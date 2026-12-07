@@ -17,6 +17,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"io"
+	"math/big"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -154,6 +155,23 @@ func rsaKey(t *testing.T, bits int) string {
 		t.Fatal(err)
 	}
 	return mustUserKey(t, &k.PublicKey)
+}
+
+// rsaKeyWithExponent returns a 2048-bit RSA authorized key whose public
+// exponent is e. crypto/rsa only generates e = 65537, and ssh.NewPublicKey
+// refuses wide exponents, so the wire blob is built by hand.
+func rsaKeyWithExponent(t *testing.T, e int64) string {
+	t.Helper()
+	k, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	blob := ssh.Marshal(struct {
+		Name string
+		E    *big.Int
+		N    *big.Int
+	}{ssh.KeyAlgoRSA, big.NewInt(e), k.N})
+	return ssh.KeyAlgoRSA + " " + base64.StdEncoding.EncodeToString(blob)
 }
 
 func ecdsaKey(t *testing.T, curve elliptic.Curve) string {
@@ -313,6 +331,12 @@ func TestRejectionParity(t *testing.T) {
 			name: "rsa-too-small",
 			req:  signReq(rsaKey(t, 1024), "k", []string{"a"}, "1h", nil, nil, nil),
 			want: "rejected public key: RSA key too small: 1024 bits (minimum 2048)",
+		},
+		{
+			// x/crypto/ssh cannot parse a certificate for this key.
+			name: "rsa-exponent-wider-than-24-bits",
+			req:  signReq(rsaKeyWithExponent(t, 1<<24+1), "k", []string{"a"}, "1h", nil, nil, nil),
+			want: "rejected public key: RSA public exponent must fit in 24 bits",
 		},
 	}
 

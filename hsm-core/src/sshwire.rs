@@ -240,6 +240,10 @@ pub fn parse_authorized_key(input: &str) -> Result<ParsedKey, KeyError> {
 /// `x/crypto/ssh.ParsePublicKey` (what cerberus uses) explicitly rejects
 /// trailing junk. Checked once, uniformly, after the match, so every key kind
 /// gets the same guarantee.
+/// Largest RSA public exponent accepted: 24 bits, the limit in
+/// golang.org/x/crypto/ssh. 65537 is the usual value.
+const RSA_MAX_EXPONENT: u64 = 0xFF_FFFF;
+
 fn parse_key_kind(algo: &str, r: &mut Reader<'_>) -> Result<KeyKind, KeyError> {
     let kind = match algo {
         "ssh-ed25519" => {
@@ -255,6 +259,15 @@ fn parse_key_kind(algo: &str, r: &mut Reader<'_>) -> Result<KeyKind, KeyError> {
             if e < 3 || e % 2 == 0 {
                 return Err(KeyError::Rejected(
                     "RSA public exponent must be an odd integer >= 3".to_string(),
+                ));
+            }
+            // golang.org/x/crypto/ssh refuses exponents wider than 24 bits
+            // ("ssh: exponent too large"), so a certificate for such a key
+            // would be signed here and then fail to parse in the Go host and
+            // in Go-based SSH servers and clients.
+            if e > RSA_MAX_EXPONENT {
+                return Err(KeyError::Rejected(
+                    "RSA public exponent must fit in 24 bits".to_string(),
                 ));
             }
             let bits = positive_mpint_bit_len(r.read_string()?)
@@ -395,13 +408,21 @@ mod tests {
             &[4][..],
             &[0x80][..],
             &[0, 3][..],
+            // 2^24 + 1: odd, but wider than x/crypto/ssh accepts.
+            &[1, 0, 0, 1][..],
+            &[0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff][..],
         ] {
-            assert!(matches!(
-                parse_authorized_key(&rsa_line(exponent)),
-                Err(KeyError::Rejected(_))
-            ));
+            assert!(
+                matches!(
+                    parse_authorized_key(&rsa_line(exponent)),
+                    Err(KeyError::Rejected(_))
+                ),
+                "{exponent:?}"
+            );
         }
         assert!(parse_authorized_key(&rsa_line(&[1, 0, 1])).is_ok());
+        // The largest accepted exponent, 2^24 - 1.
+        assert!(parse_authorized_key(&rsa_line(&[0, 0xff, 0xff, 0xff])).is_ok());
     }
 
     #[test]
