@@ -264,7 +264,16 @@ async fn session<'c, 't, 'f, 'l>(
                         Timer::after_millis(80).await;
                         // RP2350 bootrom reboot (datasheet §5.4.8.24):
                         // REBOOT_TYPE_BOOTSEL (0x0002) | NO_RETURN_ON_SUCCESS (0x0100).
-                        embassy_rp::rom_data::reboot(0x0102, 100, 0, 0);
+                        // The delay is 0: the Timer above already drained the
+                        // reply, so the ROM's own delay would only add dead time.
+                        // With NO_RETURN_ON_SUCCESS this returns only on failure
+                        // (non-zero bootrom error code).
+                        if embassy_rp::rom_data::reboot(0x0102, 0, 0, 0) != 0 {
+                            // A failed BOOTSEL reboot is deliberately not fatal:
+                            // keep serving requests in the current state rather
+                            // than resetting or hanging. The host sees the ack
+                            // but no BOOTSEL drive and can retry.
+                        }
                     }
                 }
                 Some(Event::TooLong) => {

@@ -40,14 +40,36 @@ pub fn arm_glitch_detectors() -> bool {
     armed
 }
 
+/// First of the redundant `CRIT1` rows and how many copies there are
+/// (`CRIT1` is "RBIT-8": `CRIT1`, `CRIT1_R1`..`CRIT1_R7` at rows 0x40..=0x47).
+const CRIT1_ROW: usize = 0x40;
+const CRIT1_COPIES: usize = 8;
+
 /// Whether the bootrom enforces signed boot: `CRIT1.SECURE_BOOT_ENABLE`
-/// (OTP row 0x40 bit 0, burned at production stage P4). The critical rows are
-/// 8x redundant and majority-voted by hardware/bootrom; a raw read of the
-/// first row is fine for status reporting.
+/// (bit 0 of the `CRIT1` rows, burned at production stage P4).
+///
+/// The flag is stored in 8 redundant raw rows. The exact bootrom decode rule
+/// (how many copies must be set) is not stated in the pico-sdk headers or the
+/// PAC, so this is deliberately conservative: report enabled only if copy R0
+/// is set AND a strict majority (at least 5 of 8) of the copies are set.
+/// Provisioning burns all 8 copies, so a genuinely enabled device satisfies
+/// this; a partially or oddly burned one reports `false`. A row that fails to
+/// read counts as not set.
 pub fn secure_boot_enabled() -> bool {
-    embassy_rp::otp::read_raw_word(0x40)
-        .map(|w| w & 1 != 0)
-        .unwrap_or(false)
+    let mut set = 0usize;
+    let mut r0_set = false;
+    for i in 0..CRIT1_COPIES {
+        let bit = embassy_rp::otp::read_raw_word(CRIT1_ROW + i)
+            .map(|w| w & 1 != 0)
+            .unwrap_or(false);
+        if bit {
+            set += 1;
+            if i == 0 {
+                r0_set = true;
+            }
+        }
+    }
+    r0_set && set > CRIT1_COPIES / 2
 }
 
 /// Whether the last chip reset was caused by a glitch-detector trigger —

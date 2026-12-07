@@ -141,7 +141,9 @@ Legacy wire requests containing `force:true` have no authorization effect.
 `uptimeMs`, `retryRemaining` (prod), `fwVersion`, `serial` (chip id hex, from
 OTP; also the USB serial number), `heapFreeBytes`, plus the security posture: `otpSecret` (per-device
 wrapping secret present and loaded; false for a boot whose OTP read failed), `glitchArmed` (voltage-glitch detectors
-armed), `secureBoot` (bootrom signed-boot enforcement burned), `glitchReset`
+armed), `secureBoot` (bootrom signed-boot enforcement burned: `SECURE_BOOT_ENABLE` set in
+`CRIT1` copy R0 and in at least 5 of its 8 redundant rows 0x40–0x47, a
+deliberately conservative reading; unreadable rows count as unset), `glitchReset`
 (the last chip reset was a glitch-detector trigger). The simulator reports
 `otpSecret:true` (mock secret) and the other three false.
 
