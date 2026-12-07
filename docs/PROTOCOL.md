@@ -46,7 +46,9 @@ Response: `{"signSshKey":{"signed_key":"ssh-ed25519-cert-v01@openssh.com AAAA…
 
 **Certificate population** (identical to cerberus): random 32-byte nonce, random
 `uint64` serial, `CertType` = user always, `KeyId`/`ValidPrincipals` from the
-request, `ValidAfter` = now − 300 s, `ValidBefore` = now + validity, `Extensions`
+request, `ValidAfter` = now − 300 s, `ValidBefore` = now + validity rounded up to
+whole seconds (so `500ms` gives 1 s, not a certificate that is already expired;
+cerberus truncates), `Extensions`
 = `permissions ∪ custom_attributes` (key collision rejected), `CriticalOptions`
 from the request. Signed with the device's Ed25519 CA key.
 

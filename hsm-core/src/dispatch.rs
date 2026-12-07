@@ -392,7 +392,12 @@ impl<E: EntropySource, M: Monotonic, F: FlashStore> Hsm<E, M, F> {
         let nonce = self.drbg.random_array::<32>();
         let serial = self.drbg.next_u64();
         let valid_after = (now as u64).wrapping_sub(300);
-        let valid_before = (now as u64).wrapping_add((v.duration_ns / 1_000_000_000) as u64);
+        // Certificate times are whole seconds. Round the requested validity
+        // up: truncating turned anything under 1s into a certificate that
+        // expired at issuance (validBefore == now), and shortened "1.5s" to
+        // 1s. Rounding never crosses the 24h cap, which is a whole second.
+        let validity_secs = (v.duration_ns as u64).div_ceil(1_000_000_000);
+        let valid_before = (now as u64).wrapping_add(validity_secs);
 
         let params = CertParams {
             cert_algo: &v.key.cert_algo,
@@ -1488,6 +1493,29 @@ mod tests {
         let p = r.position();
         r.skip(4).unwrap();
         u32::from_be_bytes(raw[p..p + 4].try_into().unwrap())
+    }
+
+    #[test]
+    fn sub_second_validity_rounds_up_to_a_usable_certificate() {
+        let mut h = boot();
+        call(&mut h, r#"{"hsm":{"init":{"mode":"dev"}}}"#);
+        let g = call(&mut h, r#"{"hsm":{"generateKey":{}}}"#);
+        let ca_pub = ca_pub_from_line(g["hsm"]["generateKey"]["publicKey"].as_str().unwrap());
+        call(&mut h, r#"{"hsm":{"setTime":{"unixSeconds":1700000000}}}"#);
+        for (validity, secs) in [
+            ("500ms", 1),
+            ("1ns", 1),
+            ("1.5s", 2),
+            ("1s", 1),
+            ("24h", 86400),
+        ] {
+            let resp = call(&mut h, &sign_request(validity));
+            let cert = resp["signSshKey"]["signed_key"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{validity}: {resp}"));
+            let f = verify_and_decode(cert, &ca_pub);
+            assert_eq!(f.valid_before, 1_700_000_000 + secs, "{validity}");
+        }
     }
 
     fn sign_request(validity: &str) -> String {
