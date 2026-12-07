@@ -118,7 +118,10 @@ so only firmware signed with the project boot key ever runs (see
   already running" means our signed firmware — but a signing-key compromise or
   a firmware bug is still game over. Keep the boot key offline.
 - **Possession of an unlocked/dev device.** Dev mode signs for whoever holds
-  it; that is its purpose. Production mode re-locks on USB reset/suspend.
+  it; that is its purpose. Production mode re-locks on USB reset/suspend and
+  when the host closes the serial port (DTR falling edge), so an unlock lasts
+  only while one process (normally the bridge) keeps the port open, and a
+  request half-sent by the previous opener is discarded.
 - **PIN-counter rollback by flash chip-off (bounded).** The retry counter
   lives in external flash; an attacker who desolders and rewrites it can reset
   the *online* attempt budget — but each attempt still costs a full Argon2id

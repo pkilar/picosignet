@@ -116,6 +116,11 @@ picosignet bridge --listen tcp:127.0.0.1:5000
 picosignet self-test
 ```
 
+A production-mode device relocks whenever the serial port is closed, so unlock
+it through a running bridge (`picosignet bridge --listen
+unix:/run/picosignet/mgmt.sock+mgmt,...`, then `picosignet unlock --bridge
+unix:/run/picosignet/mgmt.sock`; all device commands accept `--bridge`).
+
 For production mode (`picosignet init --prod`), the secure-boot lockdown runbook,
 and deployment details, see [`docs/PROVISIONING.md`](docs/PROVISIONING.md). For
 what the RP2350 security hardware does and does not buy (OTP-bound keys, glitch

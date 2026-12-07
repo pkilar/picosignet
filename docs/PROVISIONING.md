@@ -47,9 +47,29 @@ acceptable (see `THREAT_MODEL.md`).
 picosignet init --prod --max-retries 10           # prompts for a PIN twice
 # init in prod mode generates the CA key as part of init.
 picosignet pubkey > cerberus-ca.pub               # works while locked
-picosignet unlock                                  # prompts for the PIN
-picosignet status                                  # state: prodReady
+picosignet unlock --bridge unix:/run/picosignet/mgmt.sock   # prompts for the PIN
+picosignet status --bridge unix:/run/picosignet/mgmt.sock   # state: prodReady
 ```
+
+A production device **relocks when the host closes the serial port** (the
+firmware watches DTR). A bare `picosignet unlock` over the serial port therefore
+only lasts until that CLI process exits. To keep the device unlocked, the
+process that owns the port must stay running: start the bridge with a local
+management listener, then send management commands through it with `--bridge`
+(accepts `unix:PATH` or `tcp:HOST:PORT`; exclusive with `--port`):
+
+```sh
+picosignet bridge --listen unix:/run/picosignet/mgmt.sock+mgmt,vsock:5000 &
+picosignet unlock --bridge unix:/run/picosignet/mgmt.sock
+```
+
+With the packaged systemd unit, set `PICOSIGNET_BRIDGE_ARGS` in
+`/etc/picosignet/bridge.conf` (see the example there) and run the CLI as root:
+the unit runs as a dynamic user and `RuntimeDirectory=picosignet` is created
+`0750` owned by that user, so `/run/picosignet/mgmt.sock` is reachable only by
+root, which is what you want for a socket that accepts management commands.
+Provisioning steps that need the device unlocked (`pubkey` works while locked)
+go through the same flag.
 
 Use a strong passphrase. The KEK is bound to the on-die OTP secret, so offline
 brute-force of a flash dump is no longer possible — the passphrase budget now
@@ -176,7 +196,9 @@ network one. Prefer tagging just the listener that needs it instead, with a
 ```sh
 # Management allowed only on the local unix socket; the network-facing vsock
 # listener stays signer-only even though the process serves both.
-picosignet bridge --listen unix:/run/picosignet.sock+mgmt,vsock:5000
+picosignet bridge --listen unix:/run/picosignet/mgmt.sock+mgmt,vsock:5000
+# then, from the same host:
+picosignet unlock --bridge unix:/run/picosignet/mgmt.sock
 ```
 
 `factory-reset` and `reboot-bootloader` on a production device require the PIN

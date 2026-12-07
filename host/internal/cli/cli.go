@@ -98,7 +98,9 @@ factory-reset  erase all keys and config (destructive; prompts for the PIN
 reboot-bootloader  reset the device into the USB bootloader (for reflashing;
                prompts for the PIN in prod mode; recovery requires GPIO15 low at reset)
 
-Common flags: --port <path> (default: auto-discover), --timeout <dur>
+Common flags: --port <path> (default: auto-discover), --timeout <dur>,
+              --bridge unix:PATH|tcp:HOST:PORT (use a running bridge's +mgmt
+              listener instead of the serial port; exclusive with --port)
 `)
 }
 
@@ -106,17 +108,34 @@ Common flags: --port <path> (default: auto-discover), --timeout <dur>
 
 type commonFlags struct {
 	port    string
+	bridge  string
 	timeout time.Duration
 }
 
-func bindCommon(fs *flag.FlagSet) *commonFlags {
+// bindSerial registers the flags every serial-port consumer shares.
+func bindSerial(fs *flag.FlagSet) *commonFlags {
 	c := &commonFlags{}
 	fs.StringVar(&c.port, "port", "", "serial device path (default: auto-discover)")
 	fs.DurationVar(&c.timeout, "timeout", device.DefaultTimeout, "per-request timeout")
 	return c
 }
 
-func openDevice(c *commonFlags) (*device.Serial, error) {
+// bindCommon registers the serial flags plus --bridge, for subcommands that
+// talk to the device and may do so through a running bridge.
+func bindCommon(fs *flag.FlagSet) *commonFlags {
+	c := bindSerial(fs)
+	fs.StringVar(&c.bridge, "bridge", "", "send commands through a running bridge listener started with +mgmt "+
+		"(unix:PATH or tcp:HOST:PORT) instead of opening the serial port; exclusive with --port")
+	return c
+}
+
+func openDevice(c *commonFlags) (device.Conn, error) {
+	if c.bridge != "" {
+		if c.port != "" {
+			return nil, errors.New("--bridge and --port are mutually exclusive")
+		}
+		return device.DialBridge(c.bridge, c.timeout)
+	}
 	return device.Open(c.port, c.timeout)
 }
 
@@ -196,7 +215,7 @@ func readSecret(prompt string) (string, error) {
 
 func cmdBridge(args []string) error {
 	fs := flag.NewFlagSet("bridge", flag.ContinueOnError)
-	c := bindCommon(fs)
+	c := bindSerial(fs)
 	listen := fs.String("listen", "vsock:5000", "comma-separated listeners: vsock:PORT,tcp:HOST:PORT,unix:PATH; "+
 		"suffix an individual entry with +mgmt (e.g. unix:/run/picosignet.sock+mgmt) to allow hsm management "+
 		"commands on just that listener")
@@ -319,6 +338,13 @@ func cmdUnlock(args []string) error {
 		return err
 	}
 	fmt.Println("unlocked")
+	if c.bridge == "" {
+		fmt.Fprintln(os.Stderr, "note: a production device relocks when the host closes the serial port, "+
+			"which happens as soon as this command exits.\n"+
+			"      To keep it unlocked, run the bridge with a +mgmt listener and unlock through it:\n"+
+			"        picosignet bridge --listen unix:/run/picosignet/mgmt.sock+mgmt,vsock:5000\n"+
+			"        picosignet unlock --bridge unix:/run/picosignet/mgmt.sock")
+	}
 	return nil
 }
 
