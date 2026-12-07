@@ -198,16 +198,11 @@ impl<E: EntropySource, M: Monotonic, F: FlashStore> Hsm<E, M, F> {
     }
 
     fn load_from_flash(&mut self) {
-        let cfg = storage::CONFIG
-            .read_latest(&mut self.flash)
-            .ok()
-            .flatten()
-            .and_then(|b| DeviceConfig::from_bytes(&b));
-        let keyblob = storage::KEY
-            .read_latest(&mut self.flash)
-            .ok()
-            .flatten()
-            .and_then(|b| KeyBlob::from_bytes(&b));
+        // Only two erased copies mean "absent". A read error or a record that
+        // does not decode must not look like an uninitialized device (which
+        // accepts `init`) or like a key-less one.
+        let cfg = read_decoded(&mut self.flash, storage::CONFIG, DeviceConfig::from_bytes);
+        let keyblob = read_decoded(&mut self.flash, storage::KEY, KeyBlob::from_bytes);
         match TimeFloor::load(&mut self.flash, &self.mono) {
             Ok(floor) => {
                 self.time_floor = floor;
@@ -218,6 +213,13 @@ impl<E: EntropySource, M: Monotonic, F: FlashStore> Hsm<E, M, F> {
                 self.trusted_time_floor_unavailable = true;
             }
         }
+        let (cfg, keyblob) = match (cfg, keyblob) {
+            (Ok(cfg), Ok(keyblob)) => (cfg, keyblob),
+            _ => {
+                self.enter_storage_fault();
+                return;
+            }
+        };
         self.ca_pubkey = keyblob.as_ref().map(|kb| kb.pubkey);
         // The salt lives in the key blob (v2); a cached KEK is only meaningful
         // alongside it. Both are re-established below per mode.
@@ -252,7 +254,12 @@ impl<E: EntropySource, M: Monotonic, F: FlashStore> Hsm<E, M, F> {
                     }
                     Mode::Prod => {
                         self.drop_live_secrets();
-                        let attempts = pin::count(&mut self.flash).unwrap_or(0);
+                        // An unreadable counter must not read as zero attempts:
+                        // that would hide a lockout.
+                        let Ok(attempts) = pin::count(&mut self.flash) else {
+                            self.enter_storage_fault();
+                            return;
+                        };
                         self.pin_backoff_until_ms = if attempts > 0 {
                             (self.mono.now_micros() / 1000)
                                 .saturating_add(
@@ -476,6 +483,16 @@ impl<E: EntropySource, M: Monotonic, F: FlashStore> Hsm<E, M, F> {
     /// only the physical gesture and never another PIN guess.
     fn hsm_reboot_bootloader(&mut self, req: RebootBootloaderReq) -> HsmResponse {
         match self.state {
+            DeviceState::StorageFault => {
+                // The mode is unknown, so treat it like a locked-out
+                // production device: the physical gesture only, never a PIN.
+                if !self.physical_recovery_authorized {
+                    return HsmResponse::err(
+                        ERR_FLASH,
+                        "persistent state could not be read at boot; hold physical recovery low during reset",
+                    );
+                }
+            }
             DeviceState::ProdLocked | DeviceState::ProdReady => {
                 if !self.physical_recovery_authorized {
                     match &req.pin {
@@ -510,6 +527,9 @@ impl<E: EntropySource, M: Monotonic, F: FlashStore> Hsm<E, M, F> {
     }
 
     fn hsm_init(&mut self, req: InitReq) -> HsmResponse {
+        if self.state == DeviceState::StorageFault {
+            return storage_fault();
+        }
         if self.config.is_some() {
             return HsmResponse::err(
                 ERR_ALREADY_INIT,
@@ -626,6 +646,7 @@ impl<E: EntropySource, M: Monotonic, F: FlashStore> Hsm<E, M, F> {
 
     fn hsm_generate_key(&mut self, req: GenerateKeyReq) -> HsmResponse {
         match self.state {
+            DeviceState::StorageFault => storage_fault(),
             DeviceState::DevReady | DeviceState::ProdReady => {
                 if self.ca_pubkey.is_some() && !req.force {
                     return HsmResponse::err(ERR_KEY_EXISTS, "key already exists; pass force=true");
@@ -697,6 +718,7 @@ impl<E: EntropySource, M: Monotonic, F: FlashStore> Hsm<E, M, F> {
 
     fn hsm_unlock(&mut self, req: UnlockReq) -> HsmResponse {
         match self.state {
+            DeviceState::StorageFault => storage_fault(),
             DeviceState::ProdReady => {
                 HsmResponse::with(|r| r.unlock = Some(UnlockResp { ok: true }))
             }
@@ -724,6 +746,7 @@ impl<E: EntropySource, M: Monotonic, F: FlashStore> Hsm<E, M, F> {
 
     fn hsm_lock(&mut self) -> HsmResponse {
         match self.state {
+            DeviceState::StorageFault => storage_fault(),
             DeviceState::ProdReady => {
                 self.drop_live_secrets();
                 self.state = DeviceState::ProdLocked;
@@ -857,6 +880,7 @@ impl<E: EntropySource, M: Monotonic, F: FlashStore> Hsm<E, M, F> {
 
     fn hsm_change_pin(&mut self, req: ChangePinReq) -> HsmResponse {
         match self.state {
+            DeviceState::StorageFault => return storage_fault(),
             DeviceState::ProdReady | DeviceState::ProdLocked => {}
             DeviceState::LockedOut => {
                 return HsmResponse::err(
@@ -998,6 +1022,16 @@ impl<E: EntropySource, M: Monotonic, F: FlashStore> Hsm<E, M, F> {
             return HsmResponse::err(ERR_BAD_REQUEST, "confirm must be \"ERASE\"");
         }
         match self.state {
+            DeviceState::StorageFault => {
+                // The mode is unknown, so treat it like a locked-out
+                // production device: the physical gesture only, never a PIN.
+                if !self.physical_recovery_authorized {
+                    return HsmResponse::err(
+                        ERR_FLASH,
+                        "persistent state could not be read at boot; hold physical recovery low during reset to factory-reset",
+                    );
+                }
+            }
             DeviceState::ProdLocked | DeviceState::ProdReady => {
                 if !self.physical_recovery_authorized {
                     match &req.pin {
@@ -1072,6 +1106,18 @@ impl<E: EntropySource, M: Monotonic, F: FlashStore> Hsm<E, M, F> {
             Ok(n) => n,
             Err(_) => return Err(HsmResponse::err(ERR_FLASH, "counter read failed")),
         };
+        // Callers gate on `LockedOut`, but that state is only as good as the
+        // count read at boot. Never derive a KEK once the persisted budget is
+        // spent, whatever the in-memory state says.
+        if prior_failures >= cfg.max_retries as usize {
+            self.enter_locked_out();
+            return Err(pin_error(
+                ERR_LOCKED_OUT,
+                "too many attempts; device locked out",
+                0,
+                0,
+            ));
+        }
         if prior_failures > 0 {
             let now_ms = self.mono.now_micros() / 1000;
             if now_ms < self.pin_backoff_until_ms {
@@ -1194,6 +1240,16 @@ impl<E: EntropySource, M: Monotonic, F: FlashStore> Hsm<E, M, F> {
         self.state = DeviceState::LockedOut;
     }
 
+    /// Boot could not read or decode persistent state: forget everything
+    /// derived from it and serve nothing that depends on it.
+    fn enter_storage_fault(&mut self) {
+        self.drop_live_secrets();
+        self.config = None;
+        self.ca_pubkey = None;
+        self.pin_backoff_until_ms = 0;
+        self.state = DeviceState::StorageFault;
+    }
+
     /// Force a production device back to `ProdLocked`, dropping the live CA
     /// key, independent of the `hsm.lock` command. Intended for the firmware
     /// to call on a transport-level disconnect (USB bus reset/suspend) —
@@ -1232,6 +1288,27 @@ impl<E: EntropySource, M: Monotonic, F: FlashStore> Hsm<E, M, F> {
         self.ensure_seeded()?;
         self.drbg.reseed(&mut self.entropy)
     }
+}
+
+/// Read the latest record of `pair` and decode it. `Ok(None)` only when both
+/// copies are erased; a read error or data that does not decode is an error.
+fn read_decoded<F: FlashStore, T>(
+    f: &mut F,
+    pair: storage::AbPair,
+    decode: impl FnOnce(&[u8]) -> Option<T>,
+) -> Result<Option<T>, HalError> {
+    match pair.read_latest_fail_closed(f)? {
+        None => Ok(None),
+        Some(bytes) => decode(&bytes).map(Some).ok_or(HalError::Flash),
+    }
+}
+
+/// The refusal for anything that needs persistent state in `StorageFault`.
+fn storage_fault() -> HsmResponse {
+    HsmResponse::err(
+        ERR_FLASH,
+        "persistent state could not be read at boot; reboot, or factory-reset under physical recovery",
+    )
 }
 
 fn pin_error(code: &str, message: &str, remaining: u32, backoff: u32) -> HsmResponse {
@@ -2100,6 +2177,119 @@ mod tests {
         let r = call(&mut h, r#"{"hsm":{"setTime":{"unixSeconds":1700000000}}}"#);
         assert_eq!(r["hsm"]["error"]["code"], "ERR_FLASH");
         assert!(!h.clock.is_set());
+    }
+
+    fn init_prod_three_retries(flash: &mut MockFlash) {
+        let mut h = Hsm::boot(MockEntropy::new(1), MockClock::new(), flash);
+        let r = call(
+            &mut h,
+            r#"{"hsm":{"init":{"mode":"prod","pin":"hunter2","maxRetries":3}}}"#,
+        );
+        assert_eq!(r["hsm"]["init"]["mode"], "prod", "{r}");
+    }
+
+    /// A config record that cannot be read at boot used to look like an
+    /// uninitialized device, which accepts `init` from anyone on USB.
+    #[test]
+    fn unreadable_config_at_boot_is_a_storage_fault() {
+        for region in [Region::ConfigA, Region::ConfigB] {
+            let mut flash = MockFlash::new();
+            init_prod_three_retries(&mut flash);
+            flash.set_read_fault(Some(region));
+            let mut h = Hsm::boot(MockEntropy::new(2), MockClock::new(), &mut flash);
+            assert_eq!(h.state(), DeviceState::StorageFault);
+            let s = call(&mut h, r#"{"hsm":{"status":{}}}"#);
+            assert_eq!(s["hsm"]["status"]["state"], "storageFault");
+            for req in [
+                r#"{"hsm":{"init":{"mode":"dev"}}}"#,
+                r#"{"hsm":{"generateKey":{}}}"#,
+                r#"{"hsm":{"unlock":{"pin":"hunter2"}}}"#,
+                r#"{"hsm":{"factoryReset":{"confirm":"ERASE","pin":"hunter2"}}}"#,
+            ] {
+                let r = call(&mut h, req);
+                assert_eq!(r["hsm"]["error"]["code"], "ERR_FLASH", "{req}: {r}");
+            }
+            // The key survived all of that; a clean boot finds it again.
+            h.flash.set_read_fault(None);
+            drop(h);
+            let h = Hsm::boot(MockEntropy::new(3), MockClock::new(), &mut flash);
+            assert_eq!(h.state(), DeviceState::ProdLocked);
+            assert!(h.ca_pubkey.is_some());
+        }
+    }
+
+    #[test]
+    fn corrupt_config_or_key_record_is_a_storage_fault() {
+        for region in [Region::ConfigA, Region::KeyA] {
+            let mut flash = MockFlash::new();
+            init_prod_three_retries(&mut flash);
+            // Both copies hold data that is not a valid record.
+            let other = if region == Region::ConfigA {
+                Region::ConfigB
+            } else {
+                Region::KeyB
+            };
+            flash.corrupt(region, 20, 0x00);
+            flash.corrupt(other, 0, 0x00);
+            let h = Hsm::boot(MockEntropy::new(2), MockClock::new(), &mut flash);
+            assert_eq!(h.state(), DeviceState::StorageFault, "{region:?}");
+        }
+    }
+
+    /// Physical recovery clears a storage fault with a factory reset.
+    #[test]
+    fn storage_fault_factory_resets_under_physical_recovery() {
+        let mut flash = MockFlash::new();
+        init_prod_three_retries(&mut flash);
+        flash.corrupt(Region::ConfigA, 20, 0x00);
+        flash.corrupt(Region::ConfigB, 0, 0x00);
+        let mut h = Hsm::boot(MockEntropy::new(2), MockClock::new(), &mut flash);
+        assert_eq!(h.state(), DeviceState::StorageFault);
+        h.set_physical_recovery_authorized(true);
+        let r = call(&mut h, r#"{"hsm":{"factoryReset":{"confirm":"ERASE"}}}"#);
+        assert_eq!(r["hsm"]["factoryReset"]["ok"], true, "{r}");
+        assert_eq!(h.state(), DeviceState::Uninitialized);
+    }
+
+    /// An unreadable PIN counter used to count as zero attempts, so a
+    /// locked-out device came back as prodLocked.
+    #[test]
+    fn unreadable_pin_counter_does_not_hide_a_lockout() {
+        let mut flash = MockFlash::new();
+        init_prod_three_retries(&mut flash);
+        {
+            let mut h = Hsm::boot(MockEntropy::new(2), MockClock::new(), &mut flash);
+            for _ in 0..3 {
+                advance(&mut h, 60);
+                call(&mut h, r#"{"hsm":{"unlock":{"pin":"wrongpin"}}}"#);
+            }
+            assert_eq!(h.state(), DeviceState::LockedOut);
+        }
+        flash.set_read_fault(Some(Region::PinCounter));
+        let h = Hsm::boot(MockEntropy::new(3), MockClock::new(), &mut flash);
+        assert_eq!(h.state(), DeviceState::StorageFault);
+        drop(h);
+        flash.set_read_fault(None);
+        let h = Hsm::boot(MockEntropy::new(4), MockClock::new(), &mut flash);
+        assert_eq!(h.state(), DeviceState::LockedOut);
+    }
+
+    /// The PIN check itself refuses once the persisted count is at the limit,
+    /// even if the in-memory state says the device is only locked.
+    #[test]
+    fn spent_retry_budget_refuses_even_the_right_pin() {
+        let mut flash = MockFlash::new();
+        init_prod_three_retries(&mut flash);
+        let mut h = Hsm::boot(MockEntropy::new(2), MockClock::new(), &mut flash);
+        assert_eq!(h.state(), DeviceState::ProdLocked);
+        for _ in 0..3 {
+            pin::tick(&mut h.flash).unwrap();
+        }
+        advance(&mut h, 60);
+        let r = call(&mut h, r#"{"hsm":{"unlock":{"pin":"hunter2"}}}"#);
+        assert_eq!(r["hsm"]["error"]["code"], "ERR_LOCKED_OUT", "{r}");
+        assert_eq!(h.state(), DeviceState::LockedOut);
+        assert_eq!(pin::count(&mut h.flash).unwrap(), 3);
     }
 
     #[test]

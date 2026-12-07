@@ -119,10 +119,21 @@ authorize destruction or a reflash-enabling reboot. GPIO15 is internally
 pulled high and sampled exactly once during boot; holding it low while
 resetting latches recovery for that boot only. From `lockedOut`, only the
 physical gesture is accepted — a `pin` is never verified after exhaustion.
+The same holds for `storageFault`.
+
+**`storageFault`**: boot found a config, key or PIN-counter record that exists
+but could not be read or decoded, so the mode and retry budget are unknown.
+`init`, `generateKey`, `unlock`, `lock` and `changePin` fail with `ERR_FLASH`
+and nothing is signed. A reboot retries the read (a transient fault clears);
+`factoryReset` under physical recovery erases everything. Only two erased
+copies count as "no record"; before this state existed, an unreadable config
+looked like `uninitialized` and accepted `init`. `unlock` also refuses with
+`ERR_LOCKED_OUT`, without deriving a key, whenever the persisted attempt
+count has reached `maxRetries`.
 Legacy wire requests containing `force:true` have no authorization effect.
 
 `status` payload: `state` (`uninitialized`/`devReady`/`prodLocked`/`prodReady`/
-`lockedOut`), `mode`, `keyPresent`, `unlocked`, `clockSet`, `unixSeconds`,
+`lockedOut`/`storageFault`), `mode`, `keyPresent`, `unlocked`, `clockSet`, `unixSeconds`,
 `uptimeMs`, `retryRemaining` (prod), `fwVersion`, `serial` (chip id hex, from
 OTP), `heapFreeBytes`, plus the security posture: `otpSecret` (per-device
 wrapping secret present and loaded), `glitchArmed` (voltage-glitch detectors

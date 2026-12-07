@@ -248,7 +248,7 @@ visible at a glance:
 | ⚪ white | Busy — held while a request is handled (a prod Argon2id `unlock` visibly holds white ≈1.4 s) |
 | 🟢 green | DevReady / ProdReady — initialized and unlocked, ready to sign                               |
 | 🟠 amber | ProdLocked — production device; run `unlock` with the PIN                                    |
-| 🔴 red   | LockedOut — too many failed PIN attempts                                                     |
+| 🔴 red   | LockedOut — too many failed PIN attempts, or StorageFault — flash state unreadable at boot   |
 
 **Off (no color)** means the application is not running — the board is in
 BOOTSEL, or, after secure-boot lockdown (1c), the bootrom is refusing an

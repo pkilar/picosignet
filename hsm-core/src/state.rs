@@ -12,6 +12,10 @@
 //!                              └──factoryReset──▶ Uninitialized
 //! ```
 //!
+//! `StorageFault` sits outside this diagram: boot enters it when the config,
+//! key or PIN-counter record exists but cannot be read or decoded, and only a
+//! reboot or a physical-recovery `factoryReset` leaves it.
+//!
 //! Transition *logic* (loading/unwrapping keys, ticking counters) lives in
 //! [`crate::dispatch`]; this type just names the states and the gating
 //! predicates.
@@ -30,6 +34,11 @@ pub enum DeviceState {
     ProdReady,
     /// Production mode, retry budget exhausted. Only `factoryReset` escapes.
     LockedOut,
+    /// Persistent state could not be read or decoded at boot, so the mode and
+    /// retry budget are unknown. Nothing that writes flash or uses the key is
+    /// served; a reboot retries, and `factoryReset` under physical recovery
+    /// clears it.
+    StorageFault,
 }
 
 impl DeviceState {
@@ -41,6 +50,7 @@ impl DeviceState {
             DeviceState::ProdLocked => "prodLocked",
             DeviceState::ProdReady => "prodReady",
             DeviceState::LockedOut => "lockedOut",
+            DeviceState::StorageFault => "storageFault",
         }
     }
 
