@@ -101,7 +101,11 @@ so only firmware signed with the project boot key ever runs (see
   (e.g. the USB-bootloader glitch and IOActive's laser work). The glitch
   detectors raise the cost of the voltage-glitch class; they do not stop a lab
   with a decapping bench. This is a hobby-grade die, not a certified secure
-  element — treat the OTP binding as a strong deterrent, not an absolute.
+  element — treat the OTP binding as a strong deterrent, not an absolute. A
+  glitch during signing is a separate risk: one faulted Ed25519 signature can
+  give away the CA key. Each certificate signature is therefore verified
+  against the CA public key recorded at key generation before it leaves the
+  device, and a signature that fails is withheld.
 - **Host compromise while unlocked.** Once a production device is unlocked, a
   compromised host can request signatures until it is re-locked or unplugged.
   Mitigate with short validity, host-side rate limiting and audit, and locking

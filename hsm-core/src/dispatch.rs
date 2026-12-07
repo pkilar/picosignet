@@ -412,7 +412,12 @@ impl<E: EntropySource, M: Monotonic, F: FlashStore> Hsm<E, M, F> {
             extensions: &v.extensions,
         };
         let ca = self.ca.as_ref().expect("checked above");
-        let line = build_certificate(&params, ca);
+        let Some(ca_pub) = self.ca_pubkey else {
+            return Response::error("CA signer is not initialized; call LoadKeySigner first");
+        };
+        let Some(line) = build_certificate(&params, ca, &ca_pub) else {
+            return Response::error("internal error: certificate signature failed its self-check");
+        };
         Response {
             sign_ssh_key: Some(SigningResponse {
                 signed_key: line,
@@ -1493,6 +1498,26 @@ mod tests {
         let p = r.position();
         r.skip(4).unwrap();
         u32::from_be_bytes(raw[p..p + 4].try_into().unwrap())
+    }
+
+    /// A signature that does not verify under the recorded CA public key is
+    /// never returned (a signing fault could leak the key through it).
+    #[test]
+    fn sign_withholds_a_signature_that_does_not_verify() {
+        let mut h = boot();
+        call(&mut h, r#"{"hsm":{"init":{"mode":"dev"}}}"#);
+        call(&mut h, r#"{"hsm":{"generateKey":{}}}"#);
+        call(&mut h, r#"{"hsm":{"setTime":{"unixSeconds":1700000000}}}"#);
+        let ok = call(&mut h, &sign_request("1h"));
+        assert!(ok["signSshKey"]["signed_key"].is_string(), "{ok}");
+        // Stand-in for a fault: the live key no longer matches the record.
+        h.ca_pubkey = Some(CaKey::from_seed(&[7u8; 32]).public_bytes());
+        let r = call(&mut h, &sign_request("1h"));
+        assert_eq!(
+            r["error"],
+            "internal error: certificate signature failed its self-check"
+        );
+        assert!(r.get("signSshKey").is_none(), "{r}");
     }
 
     #[test]

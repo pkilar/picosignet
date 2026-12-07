@@ -64,7 +64,9 @@ fn marshal_tuples(map: &BTreeMap<String, String>, out: &mut Vec<u8>) {
 /// Build a signed certificate and return it as a single-line
 /// `authorized_keys` string: `<cert-algo> <base64>` (no trailing newline,
 /// matching cerberus's `TrimSpace`'d output).
-pub fn build_certificate(p: &CertParams<'_>, ca: &CaKey) -> String {
+/// Returns `None` when the signature does not verify under `ca_pub` (see
+/// [`CaKey::signature_blob_checked`]); nothing is released then.
+pub fn build_certificate(p: &CertParams<'_>, ca: &CaKey, ca_pub: &[u8; 32]) -> Option<String> {
     let mut blob = Vec::with_capacity(512);
 
     // prefix: string(cert-algo) || string(nonce) || key_body(raw)
@@ -94,15 +96,14 @@ pub fn build_certificate(p: &CertParams<'_>, ca: &CaKey) -> String {
 
     put_string(&mut blob, &[]); // reserved (empty string)
 
-    let ca_pub = ca.public_blob();
-    put_string(&mut blob, &ca_pub);
+    put_string(&mut blob, &ca.public_blob());
 
     // `blob` is now exactly the bytes Go signs (full Marshal with nil signature
     // minus its trailing 4-byte length). Sign and append the signature blob.
-    let sig_blob = ca.signature_blob(&blob);
+    let sig_blob = ca.signature_blob_checked(&blob, ca_pub)?;
     put_string(&mut blob, &sig_blob);
 
-    format!("{} {}", p.cert_algo, b64_encode(&blob))
+    Some(format!("{} {}", p.cert_algo, b64_encode(&blob)))
 }
 
 #[cfg(test)]
@@ -142,7 +143,11 @@ mod tests {
             critical_options: &crit,
             extensions: &exts,
         };
-        let line = build_certificate(&params, &ca);
+        let line = build_certificate(&params, &ca, &ca.public_bytes()).unwrap();
+        // A signature that does not verify under the recorded CA key is
+        // withheld.
+        let other = CaKey::from_seed(&[7u8; 32]).public_bytes();
+        assert!(build_certificate(&params, &ca, &other).is_none());
 
         // Decode and walk the top-level fields to confirm structure.
         let (algo, b64) = line.split_once(' ').unwrap();
