@@ -1,18 +1,21 @@
 //! Host simulator for PicoSignet.
 //!
 //! Wires `hsm-core` to the in-memory mock HAL and pumps newline-delimited JSON
-//! between stdin and stdout, exactly as the firmware does over USB CDC-ACM.
-//! Used by the differential test suite and for local protocol experiments.
+//! between stdin and stdout, framed exactly as the firmware frames USB CDC-ACM
+//! input: raw bytes through the same [`LineAssembler`], so blank lines,
+//! invalid UTF-8 and over-long lines get the firmware's answers. Used by the
+//! differential test suite and for local protocol experiments.
 //!
 //! Flags:
 //!   --deterministic-rng <hex>   seed the entropy source for reproducible runs
 //!   --fixed-time <unix-seconds> pre-set the clock (skip an explicit hsm.setTime)
 //!   --state-file <path>         load the flash image at start, save it at exit
 
-use std::io::{self, BufRead, Write};
+use std::io::{self, Read, Write};
 use std::process::ExitCode;
 
 use hsm_core::dispatch::Hsm;
+use hsm_core::lineio::{Event, LineAssembler, TOO_LONG_RESPONSE};
 use hsm_core::testhal::{MockClock, MockEntropy, MockFlash};
 
 /// Default entropy seed so the simulator is reproducible unless overridden.
@@ -73,47 +76,98 @@ fn main() -> ExitCode {
 
     let mut flash = MockFlash::new();
     if let Some(path) = &args.state_file {
-        if let Ok(data) = std::fs::read(path) {
-            flash.restore(&data);
+        match std::fs::read(path) {
+            // A state file that is not a flash image must not boot as a
+            // blank device.
+            Ok(data) => {
+                if !flash.restore(&data) {
+                    eprintln!(
+                        "hsm-sim: {path:?} is not a flash image ({} bytes)",
+                        data.len()
+                    );
+                    return ExitCode::from(2);
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                eprintln!("hsm-sim: reading {path:?}: {e}");
+                return ExitCode::from(2);
+            }
         }
     }
 
     // Drive the device over a borrowed flash so we can snapshot it after the
     // Hsm is dropped (the `&mut T: FlashStore` impl makes this work).
-    {
+    let served = {
         let mut hsm = Hsm::boot(MockEntropy::new(args.seed), MockClock::new(), &mut flash);
 
         if let Some(t) = args.fixed_time {
             let line = format!(r#"{{"hsm":{{"setTime":{{"unixSeconds":{t}}}}}}}"#);
-            let _ = hsm.process_line(line.as_bytes());
+            let resp = hsm.process_line(line.as_bytes());
+            if !is_success(&resp) {
+                eprintln!(
+                    "hsm-sim: --fixed-time {t} was refused: {}",
+                    String::from_utf8_lossy(&resp).escape_debug()
+                );
+                return ExitCode::from(2);
+            }
         }
 
-        let stdin = io::stdin();
-        let stdout = io::stdout();
-        let mut out = stdout.lock();
-        for line in stdin.lock().lines() {
-            let line = match line {
-                Ok(l) => l,
-                Err(_) => break,
-            };
-            if line.trim().is_empty() {
-                continue;
-            }
-            let resp = hsm.process_line(line.as_bytes());
-            if out
-                .write_all(&resp)
-                .and_then(|_| out.write_all(b"\n"))
-                .and_then(|_| out.flush())
-                .is_err()
-            {
-                break;
-            }
-        }
-    }
+        serve(&mut hsm)
+    };
 
     if let Some(path) = &args.state_file {
-        let _ = std::fs::write(path, flash.snapshot());
+        if let Err(e) = std::fs::write(path, flash.snapshot()) {
+            eprintln!("hsm-sim: saving {path:?}: {e}");
+            return ExitCode::FAILURE;
+        }
     }
 
-    ExitCode::SUCCESS
+    match served {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("hsm-sim: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Answer stdin lines on stdout until EOF. A closed stdout also ends the
+/// session normally (the client went away); a read error is reported.
+fn serve<F: hsm_core::hal::FlashStore>(hsm: &mut Hsm<MockEntropy, MockClock, F>) -> io::Result<()> {
+    let mut stdin = io::stdin().lock();
+    let mut out = io::stdout().lock();
+    let mut asm = LineAssembler::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = match stdin.read(&mut buf) {
+            Ok(0) => return Ok(()),
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(io::Error::new(e.kind(), format!("reading stdin: {e}"))),
+        };
+        for &b in &buf[..n] {
+            let resp = match asm.push(b) {
+                Some(Event::Line(line)) => hsm.process_line(&line),
+                Some(Event::TooLong) => TOO_LONG_RESPONSE.to_vec(),
+                None => continue,
+            };
+            if out
+                .write_all(&resp)
+                .and_then(|()| out.write_all(b"\n"))
+                .and_then(|()| out.flush())
+                .is_err()
+            {
+                return Ok(());
+            }
+        }
+    }
+}
+
+/// Whether a response carries no error, at the top level or under `hsm`.
+fn is_success(resp: &[u8]) -> bool {
+    match serde_json::from_slice::<serde_json::Value>(resp) {
+        Ok(v) => v["error"].is_null() && v["hsm"]["error"].is_null(),
+        Err(_) => false,
+    }
 }

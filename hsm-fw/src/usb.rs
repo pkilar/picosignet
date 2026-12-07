@@ -22,7 +22,7 @@ use embassy_usb::{Builder, Config};
 use static_cell::StaticCell;
 
 use hsm_core::dispatch::Hsm;
-use hsm_core::lineio::{Event, LineAssembler};
+use hsm_core::lineio::{Event, LineAssembler, TOO_LONG_RESPONSE};
 
 use crate::entropy_hal::{boot_noise, TrngEntropy};
 use crate::flash_hal::EmbassyFlash;
@@ -265,7 +265,7 @@ async fn session<'c, 't, 'f, 'l>(
                     }
                 }
                 Some(Event::TooLong) => {
-                    write_framed(tx, br#"{"error":"request too large (max 16384 bytes)"}"#).await?;
+                    write_framed(tx, TOO_LONG_RESPONSE).await?;
                 }
                 None => {}
             }
