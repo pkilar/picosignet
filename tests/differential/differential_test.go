@@ -16,6 +16,7 @@ import (
 	"crypto/rsa"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"math/big"
 	"os"
@@ -23,6 +24,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/crypto/ssh"
 )
@@ -78,15 +80,39 @@ func newSession(t *testing.T) *session {
 	return s
 }
 
+// callTimeout bounds one request/response exchange, so a wedged simulator
+// fails the test instead of hanging it.
+const callTimeout = 10 * time.Second
+
 // call sends one request line and decodes the one-line response.
 func (s *session) call(req string) map[string]any {
 	s.t.Helper()
-	if _, err := io.WriteString(s.stdin, req+"\n"); err != nil {
-		s.t.Fatal(err)
+	type result struct {
+		line []byte
+		err  error
 	}
-	line, err := s.stdout.ReadBytes('\n')
-	if err != nil {
-		s.t.Fatalf("reading response: %v", err)
+	done := make(chan result, 1)
+	go func() {
+		if _, err := io.WriteString(s.stdin, req+"\n"); err != nil {
+			done <- result{err: fmt.Errorf("writing request: %w", err)}
+			return
+		}
+		line, err := s.stdout.ReadBytes('\n')
+		if err != nil {
+			err = fmt.Errorf("reading response: %w", err)
+		}
+		done <- result{line, err}
+	}()
+	var line []byte
+	select {
+	case r := <-done:
+		if r.err != nil {
+			s.t.Fatal(r.err)
+		}
+		line = r.line
+	case <-time.After(callTimeout):
+		_ = s.cmd.Process.Kill()
+		s.t.Fatalf("no response within %v to %.80q", callTimeout, req)
 	}
 	var out map[string]any
 	if err := json.Unmarshal(line, &out); err != nil {
@@ -97,16 +123,43 @@ func (s *session) call(req string) map[string]any {
 
 // provisionDev returns a ready-to-sign dev session and the CA public key.
 func provisionDev(t *testing.T, unixTime int64) (*session, ssh.PublicKey) {
+	t.Helper()
 	s := newSession(t)
-	s.call(`{"hsm":{"init":{"mode":"dev"}}}`)
-	gen := s.call(`{"hsm":{"generateKey":{}}}`)
-	caLine := gen["hsm"].(map[string]any)["generateKey"].(map[string]any)["publicKey"].(string)
+	if init := hsmBody(t, s.call(`{"hsm":{"init":{"mode":"dev"}}}`), "init"); init["mode"] != "dev" {
+		t.Fatalf("init: unexpected reply %v", init)
+	}
+	gen := hsmBody(t, s.call(`{"hsm":{"generateKey":{}}}`), "generateKey")
+	caLine, _ := gen["publicKey"].(string)
 	caPub, _, _, _, err := ssh.ParseAuthorizedKey([]byte(caLine))
 	if err != nil {
-		t.Fatalf("parsing CA key: %v", err)
+		t.Fatalf("parsing CA key %q: %v", caLine, err)
 	}
-	s.call(`{"hsm":{"setTime":{"unixSeconds":` + itoa(unixTime) + `}}}`)
+	st := hsmBody(t, s.call(`{"hsm":{"setTime":{"unixSeconds":`+itoa(unixTime)+`}}}`), "setTime")
+	if st["ok"] != true {
+		t.Fatalf("setTime: not acknowledged: %v", st)
+	}
 	return s, caPub
+}
+
+// hsmBody returns resp["hsm"][name], failing the test with the device's own
+// error text when the reply is an error or lacks that body.
+func hsmBody(t *testing.T, resp map[string]any, name string) map[string]any {
+	t.Helper()
+	if e, ok := resp["error"]; ok {
+		t.Fatalf("%s: device error %v", name, e)
+	}
+	hsm, ok := resp["hsm"].(map[string]any)
+	if !ok {
+		t.Fatalf("%s: reply has no hsm body: %v", name, resp)
+	}
+	if e, ok := hsm["error"]; ok {
+		t.Fatalf("%s: device error %v", name, e)
+	}
+	body, ok := hsm[name].(map[string]any)
+	if !ok {
+		t.Fatalf("%s: reply lacks %q: %v", name, name, resp)
+	}
+	return body
 }
 
 func itoa(v int64) string {
@@ -260,6 +313,20 @@ func TestCertificateRoundTripsAndVerifies(t *testing.T) {
 			resp := s.call(signReq(tc.userKey, "kid-"+tc.name, []string{"alice", "bob"}, tc.validity, tc.perms, tc.custom, tc.crit))
 			cert := extractCert(t, resp)
 			verifyCASignature(t, cert, caPub)
+
+			// The certificate must be for the key and identity we asked for,
+			// not merely validly signed by the CA.
+			wantKey, _, _, _, err := ssh.ParseAuthorizedKey([]byte(tc.userKey))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(cert.Key.Marshal(), wantKey.Marshal()) {
+				t.Errorf("certified key differs from the requested key: got %s, want %s",
+					ssh.FingerprintSHA256(cert.Key), ssh.FingerprintSHA256(wantKey))
+			}
+			if want := "kid-" + tc.name; cert.KeyId != want {
+				t.Errorf("KeyId = %q, want %q", cert.KeyId, want)
+			}
 
 			if cert.CertType != ssh.UserCert {
 				t.Errorf("cert type = %d, want user (%d)", cert.CertType, ssh.UserCert)

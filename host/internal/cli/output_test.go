@@ -93,6 +93,52 @@ func TestCanonicalPublicKey(t *testing.T) {
 	}
 }
 
+func TestCheckSelfTestCert(t *testing.T) {
+	newKey := func() (ssh.PublicKey, ssh.Signer) {
+		pub, priv, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sp, err := ssh.NewPublicKey(pub)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sg, err := ssh.NewSignerFromKey(priv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return sp, sg
+	}
+	userKey, _ := newKey()
+	otherKey, _ := newKey()
+	_, ca := newKey()
+
+	issue := func(key ssh.PublicKey, id string, principals []string, typ uint32) *ssh.Certificate {
+		c := &ssh.Certificate{Key: key, KeyId: id, ValidPrincipals: principals, CertType: typ, ValidBefore: ssh.CertTimeInfinity}
+		if err := c.SignCert(rand.Reader, ca); err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	const id = "picosignet-self-test"
+	want := []string{"selftest"}
+
+	if err := checkSelfTestCert(issue(userKey, id, want, ssh.UserCert), userKey, id, want); err != nil {
+		t.Fatalf("good cert rejected: %v", err)
+	}
+	for name, c := range map[string]*ssh.Certificate{
+		"wrong key":        issue(otherKey, id, want, ssh.UserCert),
+		"wrong key id":     issue(userKey, "other", want, ssh.UserCert),
+		"wrong principals": issue(userKey, id, []string{"root"}, ssh.UserCert),
+		"extra principal":  issue(userKey, id, []string{"selftest", "root"}, ssh.UserCert),
+		"host cert":        issue(userKey, id, want, ssh.HostCert),
+	} {
+		if err := checkSelfTestCert(c, userKey, id, want); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}
+
 func TestSendHsmEscapesDeviceStrings(t *testing.T) {
 	reply := `{"hsm":{"error":{"code":"E\nFAKE","message":"bad\u001b[31m ‮"}}}`
 	err := roundTripErr(t, reply)

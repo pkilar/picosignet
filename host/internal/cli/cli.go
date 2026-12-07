@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -766,7 +767,33 @@ func cmdSelfTest(args []string) error {
 	if err := caPub.Verify(bytesForSigning(cert), cert.Signature); err != nil {
 		return fmt.Errorf("certificate signature does not verify: %w", err)
 	}
-	fmt.Println("end-to-end signing check: ok (certificate verifies against the device CA)")
+	if err := checkSelfTestCert(cert, sshUser, "picosignet-self-test", []string{"selftest"}); err != nil {
+		return err
+	}
+	fmt.Println("end-to-end signing check: ok (certificate verifies against the device CA and matches the request)")
+	return nil
+}
+
+// checkSelfTestCert confirms the certificate is for the key, identity and
+// principals the self-test asked for. A CA signature alone only proves the
+// device signed something, not that it signed this request.
+func checkSelfTestCert(cert *ssh.Certificate, wantKey ssh.PublicKey, wantKeyID string, wantPrincipals []string) error {
+	if cert.CertType != ssh.UserCert {
+		return fmt.Errorf("certificate type is %d, want user certificate (%d)", cert.CertType, ssh.UserCert)
+	}
+	if cert.Key == nil || !bytes.Equal(cert.Key.Marshal(), wantKey.Marshal()) {
+		return errors.New("certificate was issued for a different public key than the one submitted")
+	}
+	if cert.KeyId != wantKeyID {
+		return fmt.Errorf("certificate key ID is %s, want %s", safeText(cert.KeyId), safeText(wantKeyID))
+	}
+	if !slices.Equal(cert.ValidPrincipals, wantPrincipals) {
+		quoted := make([]string, len(cert.ValidPrincipals))
+		for i, p := range cert.ValidPrincipals {
+			quoted[i] = safeText(p)
+		}
+		return fmt.Errorf("certificate principals are [%s], want %v", strings.Join(quoted, " "), wantPrincipals)
+	}
 	return nil
 }
 
