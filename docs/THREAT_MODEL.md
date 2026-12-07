@@ -117,6 +117,17 @@ so only firmware signed with the project boot key ever runs (see
   of uptime), so it cannot pre-mint certificates dated far outside their true
   issuance window. It can still request certificates at the *actual* current
   time for as long as it holds an unlocked session.
+- **Whoever can reach the bridge.** Anyone who can connect to a signer
+  listener can request certificates while the device is unlocked. The default
+  listener is `vsock:5000`, which every guest VM on a hypervisor host can
+  reach, and a non-loopback `tcp:` listener is reachable from any host that
+  can route to it. The bridge logs a startup warning for both but does not
+  refuse them (vsock is the enclave contract); restrict them with the
+  hypervisor or a firewall. Management is off on every listener unless marked
+  `+mgmt`; the packaged management socket lives in the unit's 0750
+  `RuntimeDirectory`, owned by the service's dynamic user, so in practice only
+  root reaches it. Network clients see device failures only as
+  `device unavailable`, without device paths or driver errors.
 - **RAM scraping by code already running on the device.** The OTP secret and
   (while unlocked) the CA seed live in SRAM. With secure boot burned, "code
   already running" means our signed firmware — but a signing-key compromise or

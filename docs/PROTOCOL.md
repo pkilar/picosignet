@@ -95,6 +95,15 @@ fails these checks for any other reason, a repeated signer-path key included,
 is answered by the bridge with `{"error":"json.Unmarshal failed: …"}` and never
 reaches the device.
 
+The bridge answers a request line longer than its 256 KiB limit with
+`{"error":"request too large (max 262144 bytes)"}` and closes the connection,
+rejects any line over the device's 16 KiB cap with
+`{"error":"request too large (max 16384 bytes)"}` without contacting the device,
+and reports device I/O failures to clients only as
+`{"error":"device unavailable"}`; details go to the bridge log. Only
+newline-terminated lines are forwarded; a line cut short by a timeout or
+disconnect is discarded.
+
 Error object: `{"code":"ERR_*","message":"…","remainingAttempts":N,"backoffMs":N}`
 (the last two only on PIN failures/backoff).
 
