@@ -268,7 +268,10 @@ impl<E: EntropySource, M: Monotonic, F: FlashStore> Hsm<E, M, F> {
                         } else {
                             0
                         };
-                        if keyblob.is_some() && attempts >= c.max_retries as usize {
+                        // Spent budget means locked out whether or not the key
+                        // survived: wipe-on-lockout erases it, and that device
+                        // must not come back as an ordinary prodLocked one.
+                        if attempts >= c.max_retries as usize {
                             self.enter_locked_out();
                         } else {
                             self.state = DeviceState::ProdLocked;
@@ -1829,6 +1832,34 @@ mod tests {
         let fr = call(&mut h, r#"{"hsm":{"factoryReset":{"confirm":"ERASE"}}}"#);
         assert_eq!(fr["hsm"]["factoryReset"]["ok"], true);
         assert_eq!(h.state(), DeviceState::Uninitialized);
+    }
+
+    /// After wipe-on-lockout the key is gone but the budget is still spent;
+    /// a reboot used to bring the device back as prodLocked.
+    #[test]
+    fn wiped_lockout_is_still_locked_out_after_reboot() {
+        let mut flash = MockFlash::new();
+        {
+            let mut h = Hsm::boot(MockEntropy::new(1), MockClock::new(), &mut flash);
+            call(
+                &mut h,
+                r#"{"hsm":{"init":{"mode":"prod","pin":"hunter2","maxRetries":3,"wipeOnLockout":true}}}"#,
+            );
+            for _ in 0..3 {
+                call(&mut h, r#"{"hsm":{"unlock":{"pin":"nope"}}}"#);
+                advance(&mut h, 1);
+            }
+            assert_eq!(h.state(), DeviceState::LockedOut);
+        }
+        let mut h = Hsm::boot(MockEntropy::new(2), MockClock::new(), &mut flash);
+        let s = call(&mut h, r#"{"hsm":{"status":{}}}"#);
+        assert_eq!(s["hsm"]["status"]["state"], "lockedOut", "{s}");
+        assert_eq!(s["hsm"]["status"]["keyPresent"], false);
+        let fr = call(
+            &mut h,
+            r#"{"hsm":{"factoryReset":{"confirm":"ERASE","pin":"hunter2"}}}"#,
+        );
+        assert_eq!(fr["hsm"]["error"]["code"], "ERR_LOCKED_OUT", "{fr}");
     }
 
     #[test]
