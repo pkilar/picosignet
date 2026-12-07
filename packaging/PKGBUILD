@@ -25,6 +25,7 @@ provides=('picosignet')
 conflicts=('picosignet')
 # Admin edits to the bridge environment file must survive upgrades.
 backup=('etc/picosignet/bridge.conf')
+install=picosignet.install
 # Go binaries carry no useful debug split; skip the -debug subpackage.
 options=('!debug')
 source=("git+https://github.com/pkilar/picosignet.git"

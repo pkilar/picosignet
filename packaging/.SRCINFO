@@ -3,6 +3,7 @@ pkgbase = picosignet-git
 	pkgver = r48.996252d
 	pkgrel = 1
 	url = https://github.com/pkilar/picosignet
+	install = picosignet.install
 	arch = x86_64
 	arch = aarch64
 	license = Apache-2.0 OR MIT
