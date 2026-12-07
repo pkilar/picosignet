@@ -64,8 +64,11 @@ so only firmware signed with the project boot key ever runs (see
   button, but whoever can reach it and prove PIN knowledge or boot with the
   physical recovery strap held low.
 - **Power-glitch retry-counter bypass.** A tick that is interrupted mid-program
-  still counts, and the tick is confirmed before the KEK is derived. Glitching
-  costs an attempt rather than granting a free one.
+  still counts, and the tick is read back from flash before the KEK is derived:
+  if the count did not advance (a glitched program, or flash block-protect bits
+  set by someone with access to the chip), the attempt is refused with
+  `ERR_FLASH` before any PIN check. Glitching costs an attempt rather than
+  granting a free one.
 - **Voltage fault injection (raised bar).** The glitch detectors are armed and
   config-locked at every boot (sensitivity 2/3); a trigger hard-resets the
   switched-core power domain with no software in the loop. `status` reports

@@ -1287,6 +1287,7 @@ fn hexval(c: u8) -> Option<u8> {
 mod tests {
     use super::*;
     use crate::sshwire::{b64_decode, b64_encode, put_string, Reader};
+    use crate::hal::Region;
     use crate::testhal::{MockClock, MockEntropy, MockFlash};
     use alloc::vec;
     use ed25519_dalek::{Signature, Verifier, VerifyingKey};
@@ -1593,6 +1594,33 @@ mod tests {
             e["error"],
             "CA signer is not initialized; call LoadKeySigner first"
         );
+    }
+
+    /// If the attempt counter does not advance (a write-protected or failing
+    /// sector accepts the program and changes nothing), unlock must stop
+    /// before the KEK is derived. Otherwise every guess, right or wrong, would
+    /// be free.
+    #[test]
+    fn unlock_refuses_when_attempt_tick_does_not_stick() {
+        let mut h = boot();
+        call(
+            &mut h,
+            r#"{"hsm":{"init":{"mode":"prod","pin":"hunter2","maxRetries":3}}}"#,
+        );
+        h.flash.set_silent_program_drop(Some(Region::PinCounter));
+        for pin in ["wrongpin", "hunter2"] {
+            let r = call(
+                &mut h,
+                &format!(r#"{{"hsm":{{"unlock":{{"pin":"{pin}"}}}}}}"#),
+            );
+            assert_eq!(r["hsm"]["error"]["code"], "ERR_FLASH", "{pin}: {r}");
+            assert_eq!(h.state(), DeviceState::ProdLocked);
+            assert_eq!(pin::count(&mut h.flash).unwrap(), 0);
+        }
+
+        h.flash.set_silent_program_drop(None);
+        let u = call(&mut h, r#"{"hsm":{"unlock":{"pin":"hunter2"}}}"#);
+        assert_eq!(u["hsm"]["unlock"]["ok"], true, "{u}");
     }
 
     #[test]

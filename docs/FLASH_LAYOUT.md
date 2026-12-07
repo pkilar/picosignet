@@ -41,7 +41,10 @@ magic "UHSM" (u32) | version (u16=2) | seq (u32) | payload_len (u16) | payload |
 - **Read**: parse both copies; pick the highest `seq` whose CRC validates. A torn
   write leaves the older valid copy intact.
 - **Write**: `seq = max(existing)+1`, written to the *lower-seq* copy, so the most
-  recent good record survives until the new write completes.
+  recent good record survives until the new write completes. The whole sector
+  is read back after programming and must match byte for byte; otherwise the
+  write fails with `ERR_FLASH`. The RP2350 ROM flash routines return no status,
+  so this read-back is how a write-protected or failing chip is noticed.
 - CRC-32 (ISO-HDLC) over everything preceding the CRC.
 - The schema `version` is **2**. v1 (which stored the Argon2 salt in the config
   record) is rejected by the version check.
@@ -123,9 +126,10 @@ The `PIN_COUNTER` sector is a bit-clear tick log: erased (`0xFF`) means zero
 attempts; each attempt programs the next byte toward `0x00`. A correct unlock
 erases the sector. A byte counts as a used attempt as soon as it leaves `0xFF`,
 so a half-completed (power-glitched) tick still counts — **fail-closed**. The
-tick is written and confirmed *before* the KEK is derived, so a glitch during
-verification always costs an attempt; it cannot be used to brute-force the PIN
-for free. Up to 4096 attempts fit per erase, far above any sane `max_retries`.
+tick is written and then read back *before* the KEK is derived: if the count did
+not advance (a write-protected sector, a lost program), `unlock` fails with
+`ERR_FLASH` and no PIN is checked. A glitch during verification therefore always
+costs an attempt; it cannot be used to brute-force the PIN for free. Up to 4096 attempts fit per erase, far above any sane `max_retries`.
 
 The exponential backoff between attempts (`min(250 ms·2^n, 30 s)`) is enforced
 as a non-blocking gate. Each failure sets an absolute monotonic deadline; on

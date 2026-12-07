@@ -195,6 +195,17 @@ fn write_record<F: FlashStore>(
         let off = p * PAGE_LEN;
         f.program(region, off, &sector[off..off + PAGE_LEN])?;
     }
+
+    // Read the whole sector back. The RP2350 ROM erase/program routines report
+    // no status, and a write-protected or failing chip accepts commands while
+    // changing nothing, so this is the only way a lost write is noticed
+    // before the caller reports success. Comparing the full sector also
+    // catches an erase that left stale bits behind.
+    let mut readback = vec![0u8; SECTOR_LEN];
+    f.read(region, &mut readback)?;
+    if readback != sector {
+        return Err(HalError::Flash);
+    }
     Ok(())
 }
 
@@ -406,6 +417,20 @@ mod tests {
         assert_eq!(
             CONFIG.read_latest(&mut f).unwrap().as_deref(),
             Some(&b"third"[..])
+        );
+    }
+
+    #[test]
+    fn write_that_does_not_stick_is_an_error() {
+        let mut f = MockFlash::new();
+        CONFIG.write(&mut f, b"first").unwrap();
+        // The next write targets copy B; make the chip ignore it.
+        f.set_silent_program_drop(Some(Region::ConfigB));
+        assert_eq!(CONFIG.write(&mut f, b"second"), Err(HalError::Flash));
+        // The previous record is still the latest.
+        assert_eq!(
+            CONFIG.read_latest(&mut f).unwrap().as_deref(),
+            Some(&b"first"[..])
         );
     }
 
