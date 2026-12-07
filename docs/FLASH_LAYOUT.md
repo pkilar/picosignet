@@ -51,11 +51,24 @@ magic "UHSM" (u32) | version (u16=2) | seq (u32) | payload_len (u16) | payload |
 
 ### Trusted-time-floor payload
 
-`unix_seconds (i64, big-endian)`. The floor survives reboot, so the first
-normal `setTime` must remain within the normal 15-minute drift allowance.
-Holding GPIO15 low during reset authorizes an intentional larger re-anchor.
-Within a boot, later resyncs are validated against an immutable monotonic
-anchor, and the persisted floor advances only from monotonic elapsed time.
+`floor_unix_seconds (i64, big-endian) | allowance_seconds (u32, big-endian)`.
+A record holding only the 8-byte floor (written by earlier firmware) loads with
+a full allowance.
+
+The floor is the latest time the device can vouch for itself. It starts at an
+anchor (the first time ever set, or a re-anchor with GPIO15 held low during
+reset) and then advances with measured uptime, never with host-supplied time.
+After a reboot the first `setTime` must be within 15 minutes of it. That first
+set may also pull the floor forward toward the host's time, to cover the
+downtime the device could not measure, but only out of the allowance: at most
+900 s, refilled at 900 s per day of uptime, and only in steps of at least 60 s.
+
+Page 0 of the record's sector holds the record. The rest of the sector is a
+bit-clear tick log, like the PIN counter: each byte that has left `0xFF` is
+60 s of uptime measured since the record was written. A tick is a one-byte
+program, so the floor is saved every minute (at the next request) without
+erasing anything. The record is rewritten only when the allowance is used or
+the 3840-tick log fills (~2.7 days of uptime).
 
 ### DeviceConfig payload
 

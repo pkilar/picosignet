@@ -104,10 +104,12 @@ so only firmware signed with the project boot key ever runs (see
   Mitigate with short validity, host-side rate limiting and audit, and locking
   the device when idle (`picosignet lock`). `setTime` cannot be abused to
   widen this window: it is bounded by an immutable monotonic boot anchor and a
-  persistent cross-reboot floor, so a compromised host cannot ratchet it
-  forward to pre-mint certificates dated outside their true issuance window —
-  but it can still request certificates at the *actual* current time for as
-  long as it holds an unlocked session.
+  persistent cross-reboot floor that advances with measured uptime. Rebooting
+  does not help either: a host that lies about the time can move the floor
+  ahead of real time by at most the drift allowance (900 s, plus 900 s per day
+  of uptime), so it cannot pre-mint certificates dated far outside their true
+  issuance window. It can still request certificates at the *actual* current
+  time for as long as it holds an unlocked session.
 - **RAM scraping by code already running on the device.** The OTP secret and
   (while unlocked) the CA seed live in SRAM. With secure boot burned, "code
   already running" means our signed firmware — but a signing-key compromise or
@@ -122,9 +124,11 @@ so only firmware signed with the project boot key ever runs (see
 - **Supply-chain / board-level implants.** Out of scope.
 - **Wall-clock knowledge after power loss.** The device has neither a
   battery-backed RTC nor authenticated external time. The persistent floor
-  prevents reboot-based arbitrary reset and GPIO15 deliberately authorizes a
-  large re-anchor after legitimate long downtime, but it cannot establish
-  perfect wall-clock truth after power loss.
+  prevents reboot-based arbitrary reset, but it cannot tell downtime from a
+  host pushing time forward, so it absorbs at most the drift allowance per
+  reboot. Downtime beyond what the allowance covers (more than about 15 minutes
+  in a day) makes the first `setTime` fail until GPIO15 physical recovery
+  re-anchors.
 
 ## Deliberately out of scope (and why)
 

@@ -28,6 +28,11 @@ const HEADER: usize = 12;
 
 const CRC32: Crc<u32> = Crc::<u32>::new(&CRC_32_ISO_HDLC);
 
+/// Bytes a record with `payload_len` bytes of payload occupies in its sector.
+pub const fn record_len(payload_len: usize) -> usize {
+    HEADER + payload_len + 4
+}
+
 /// An A/B sector pair providing atomic, power-fail-safe single-record storage.
 #[derive(Clone, Copy)]
 pub struct AbPair {
@@ -67,19 +72,29 @@ impl AbPair {
         &self,
         f: &mut F,
     ) -> Result<Option<Vec<u8>>, HalError> {
+        Ok(self
+            .read_latest_fail_closed_located(f)?
+            .map(|(_, payload)| payload))
+    }
+
+    /// [`Self::read_latest_fail_closed`], also naming the copy the record came
+    /// from, for callers that keep more state in the rest of that sector.
+    pub fn read_latest_fail_closed_located<F: FlashStore>(
+        &self,
+        f: &mut F,
+    ) -> Result<Option<(Region, Vec<u8>)>, HalError> {
         let ra = read_record_state(f, self.a)?;
         let rb = read_record_state(f, self.b)?;
         match (ra, rb) {
             (RecordState::Valid(sa, pa), RecordState::Valid(sb, pb)) => {
                 if sa >= sb {
-                    Ok(Some(pa))
+                    Ok(Some((self.a, pa)))
                 } else {
-                    Ok(Some(pb))
+                    Ok(Some((self.b, pb)))
                 }
             }
-            (RecordState::Valid(_, payload), _) | (_, RecordState::Valid(_, payload)) => {
-                Ok(Some(payload))
-            }
+            (RecordState::Valid(_, payload), _) => Ok(Some((self.a, payload))),
+            (_, RecordState::Valid(_, payload)) => Ok(Some((self.b, payload))),
             (RecordState::Erased, RecordState::Erased) => Ok(None),
             _ => Err(HalError::Flash),
         }
@@ -89,6 +104,15 @@ impl AbPair {
     /// the copy with the lower current seq so the newest prior record is
     /// preserved until this write completes.
     pub fn write<F: FlashStore>(&self, f: &mut F, payload: &[u8]) -> Result<(), HalError> {
+        self.write_located(f, payload).map(|_| ())
+    }
+
+    /// [`Self::write`], returning the copy that now holds the record.
+    pub fn write_located<F: FlashStore>(
+        &self,
+        f: &mut F,
+        payload: &[u8],
+    ) -> Result<Region, HalError> {
         let sa = read_record(f, self.a)?.map(|(s, _)| s);
         let sb = read_record(f, self.b)?.map(|(s, _)| s);
         let max_seq = core::cmp::max(sa.unwrap_or(0), sb.unwrap_or(0));
@@ -100,7 +124,8 @@ impl AbPair {
         } else {
             self.b
         };
-        write_record(f, target, new_seq, payload)
+        write_record(f, target, new_seq, payload)?;
+        Ok(target)
     }
 
     /// Erase both copies (factory reset).

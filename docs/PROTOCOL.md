@@ -142,10 +142,12 @@ armed), `secureBoot` (bootrom signed-boot enforcement burned), `glitchReset`
   `setTime` on connect and every 5 minutes. The first accepted time is an
   immutable monotonic trust anchor for that boot, so repeated individually
   small resyncs cannot ratchet time forward. A power-fail-safe A/B record
-  persists a trusted floor; after reboot, a normal first set must remain within
-  15 minutes of it. GPIO15 held low during reset authorizes a larger legitimate
-  re-anchor. The floor advances only from monotonic elapsed time, never from a
-  later host resync.
+  persists a trusted floor that advances with measured uptime (saved every
+  minute); after reboot, a normal first set must remain within 15 minutes of
+  it. That first set may move the floor forward by at most the drift allowance
+  (900 s, refilled at 900 s per day of uptime) to cover the downtime; later
+  resyncs never move it. GPIO15 held low during reset authorizes a larger
+  legitimate re-anchor, for example after a long power-off.
 - **Entropy**: the RP2350 hardware TRNG is sampled raw (its built-in
   post-processing bypassed), health-checked on-device (repetition-count +
   adaptive-proportion per SP 800-90B), then SHA-512-conditioned into a ChaCha20
