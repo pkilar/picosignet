@@ -221,8 +221,13 @@ func cmdBridge(args []string) error {
 		"commands on just that listener")
 	allowRemoteMgmt := fs.Bool("allow-remote-mgmt", false, "permit hsm management commands from network clients "+
 		"on every listener (prefer tagging one listener with +mgmt instead — see --listen)")
+	maxPerIP := fs.Int("max-conns-per-ip", 8, "max concurrent connections from one source IP on tcp listeners "+
+		"(0 = unlimited; not applied to unix or vsock listeners)")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if *maxPerIP < 0 {
+		return errors.New("--max-conns-per-ip must be >= 0")
 	}
 	conn, err := openDevice(c)
 	if err != nil {
@@ -235,6 +240,7 @@ func cmdBridge(args []string) error {
 	return bridge.Run(ctx, conn, bridge.Options{
 		Listen:          splitNonEmpty(*listen),
 		AllowRemoteMgmt: *allowRemoteMgmt,
+		MaxConnsPerIP:   *maxPerIP,
 	})
 }
 
