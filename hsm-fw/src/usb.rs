@@ -68,7 +68,19 @@ pub async fn run(_spawner: Spawner, p: Peripherals) {
     // local physical recovery capability, never a protocol-controlled flag.
     let physical_recovery_authorized = {
         let recovery = Input::new(p.PIN_15, Pull::Up);
-        recovery.is_low()
+        // Let the internal pull-up charge the pin before reading it: sampled
+        // immediately, a floating pin can still read low. Then require three
+        // samples ~1 ms apart to all be low, so a single noisy read cannot
+        // latch recovery. Still sampled only here, never again.
+        Timer::after_millis(2).await;
+        let mut all_low = true;
+        for i in 0..3 {
+            if i > 0 {
+                Timer::after_millis(1).await;
+            }
+            all_low &= recovery.is_low();
+        }
+        all_low
     };
     // Arm the voltage-glitch detectors before anything touches key material;
     // the config locks until next reset.
