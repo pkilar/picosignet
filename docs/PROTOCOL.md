@@ -46,7 +46,9 @@ Response: `{"signSshKey":{"signed_key":"ssh-ed25519-cert-v01@openssh.com AAAA…
 
 **Certificate population** (identical to cerberus): random 32-byte nonce, random
 `uint64` serial, `CertType` = user always, `KeyId`/`ValidPrincipals` from the
-request, `ValidAfter` = now − 300 s, `ValidBefore` = now + validity, `Extensions`
+request, `ValidAfter` = now − 300 s, `ValidBefore` = now + validity rounded up to
+whole seconds (so `500ms` gives 1 s, not a certificate that is already expired;
+cerberus truncates), `Extensions`
 = `permissions ∪ custom_attributes` (key collision rejected), `CriticalOptions`
 from the request. Signed with the device's Ed25519 CA key.
 
@@ -93,6 +95,15 @@ fails these checks for any other reason, a repeated signer-path key included,
 is answered by the bridge with `{"error":"json.Unmarshal failed: …"}` and never
 reaches the device.
 
+The bridge answers a request line longer than its 256 KiB limit with
+`{"error":"request too large (max 262144 bytes)"}` and closes the connection,
+rejects any line over the device's 16 KiB cap with
+`{"error":"request too large (max 16384 bytes)"}` without contacting the device,
+and reports device I/O failures to clients only as
+`{"error":"device unavailable"}`; details go to the bridge log. Only
+newline-terminated lines are forwarded; a line cut short by a timeout or
+disconnect is discarded.
+
 Error object: `{"code":"ERR_*","message":"…","remainingAttempts":N,"backoffMs":N}`
 (the last two only on PIN failures/backoff).
 
@@ -138,13 +149,20 @@ Legacy wire requests containing `force:true` have no authorization effect.
 `lockedOut`/`storageFault`), `mode`, `keyPresent`, `unlocked`, `clockSet`, `unixSeconds`,
 `uptimeMs`, `retryRemaining` (prod), `fwVersion`, `serial` (chip id hex, from
 OTP; also the USB serial number), `heapFreeBytes`, plus the security posture: `otpSecret` (per-device
-wrapping secret present and loaded), `glitchArmed` (voltage-glitch detectors
-armed), `secureBoot` (bootrom signed-boot enforcement burned), `glitchReset`
+wrapping secret present and loaded; false for a boot whose OTP read failed), `glitchArmed` (voltage-glitch detectors
+armed), `secureBoot` (bootrom signed-boot enforcement burned: `SECURE_BOOT_ENABLE` set in
+`CRIT1` copy R0 and in at least 5 of its 8 redundant rows 0x40–0x47, a
+deliberately conservative reading; unreadable rows count as unset), `glitchReset`
 (the last chip reset was a glitch-detector trigger). The simulator reports
 `otpSecret:true` (mock secret) and the other three false.
 
 `selfTest` payload: `{"ok":bool,"tests":{"ed25519Kat","sha2Kat","aeadKat",
-"drbgHealth","flashCrc","otpSecret"}}` each `"pass"`/`"fail"`.
+"drbgHealth","flashCrc","otpSecret"}}` each `"pass"`/`"fail"`; `ok` is true only
+when all six pass. `drbgHealth` draws a fresh sample from the TRNG through the
+startup health tests and reseeds the DRBG with it. `flashCrc` checks every copy
+of the config, key and time-floor records (each must pass its CRC or be fully
+erased) and that the PIN-attempt log decodes, so it also fails after a torn
+write that left one copy damaged while the other still serves reads.
 
 ### Notable behaviors
 

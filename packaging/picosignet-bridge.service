@@ -43,6 +43,19 @@ LockPersonality=yes
 MemoryDenyWriteExecute=yes
 SystemCallFilter=@system-service
 SystemCallErrorNumber=EPERM
+SystemCallArchitectures=native
+UMask=0077
+ProtectKernelLogs=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+# The serial port is opened through the uucp group, and vsock/unix/tcp need no
+# capabilities, so drop them all.
+CapabilityBoundingSet=
+# Follow-ups, deliberately not set here: ProtectClock=yes (it implies a
+# DeviceAllow= entry, which turns DevicePolicy=auto into a closed policy and
+# would then also need DeviceAllow=char-ttyACM rw and the vsock node), and
+# DevicePolicy=/DeviceAllow= or IPAddressDeny= for the network listeners.
 # vsock (default), plus unix/tcp for overridden listeners. The serial and vsock
 # device nodes must stay visible, so PrivateDevices is deliberately not set.
 RestrictAddressFamilies=AF_UNIX AF_VSOCK AF_INET AF_INET6

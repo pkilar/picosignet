@@ -15,6 +15,7 @@ use core::marker::PhantomData;
 use serde::de::value::MapAccessDeserializer;
 use serde::de::{Deserializer, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 /// Deserialize an optional request variant or command from a JSON object
 /// (or `null`, meaning absent) and nothing else. serde's derived
@@ -234,7 +235,7 @@ pub struct HsmRequest {
 #[derive(Debug, Default, Deserialize)]
 pub struct EmptyReq {}
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct InitReq {
     #[serde(default)]
     pub mode: String,
@@ -252,7 +253,7 @@ pub struct GenerateKeyReq {
     pub force: bool,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct UnlockReq {
     #[serde(default)]
     pub pin: String,
@@ -264,7 +265,7 @@ pub struct SetTimeReq {
     pub unix_seconds: i64,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct ChangePinReq {
     #[serde(rename = "currentPin", default)]
     pub current_pin: String,
@@ -278,7 +279,7 @@ pub struct AddEntropyReq {
     pub hex: String,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct FactoryResetReq {
     #[serde(default)]
     pub confirm: String,
@@ -289,7 +290,7 @@ pub struct FactoryResetReq {
     pub pin: Option<String>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct RebootBootloaderReq {
     /// Current PIN — required to reboot a `prodLocked`/`prodReady` device into
     /// the USB bootloader unless firmware latched physical recovery at boot.

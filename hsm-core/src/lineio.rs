@@ -7,6 +7,7 @@
 //! oversize line is drained to the next newline and reported as an error.
 
 use alloc::vec::Vec;
+use zeroize::Zeroize;
 
 /// Maximum accepted request line length.
 pub const MAX_LINE: usize = 16 * 1024;
@@ -24,10 +25,21 @@ pub enum Event {
 }
 
 /// Accumulates bytes into newline-delimited lines.
+///
+/// Lines carry PINs (`unlock`, `changePin`), so the assembler never leaves a
+/// copy behind in freed heap: it grows its buffer itself, wiping the old one,
+/// wipes a discarded over-long line, and wipes what it holds when dropped.
+/// The caller owns (and should wipe) each [`Event::Line`] it is handed.
 #[derive(Default)]
 pub struct LineAssembler {
     buf: Vec<u8>,
     overflowed: bool,
+}
+
+impl Drop for LineAssembler {
+    fn drop(&mut self) {
+        self.buf.zeroize();
+    }
 }
 
 impl LineAssembler {
@@ -54,8 +66,15 @@ impl LineAssembler {
         }
         if self.buf.len() >= MAX_LINE {
             self.overflowed = true;
-            self.buf.clear();
+            self.buf.zeroize();
             return None;
+        }
+        if self.buf.len() == self.buf.capacity() {
+            // `push` would reallocate and free the old buffer unwiped.
+            let mut bigger = Vec::with_capacity((self.buf.capacity() * 2).clamp(64, MAX_LINE));
+            bigger.extend_from_slice(&self.buf);
+            self.buf.zeroize();
+            self.buf = bigger;
         }
         self.buf.push(b);
         None
@@ -80,6 +99,28 @@ mod tests {
     fn too_long_response_names_the_limit() {
         let text = core::str::from_utf8(TOO_LONG_RESPONSE).unwrap();
         assert!(text.contains(&alloc::format!("(max {MAX_LINE} bytes)")));
+    }
+
+    /// The assembler grows its own buffer (wiping the old one); a line that
+    /// crosses many growth steps, and one exactly at the cap, still arrive
+    /// whole.
+    #[test]
+    fn long_lines_survive_buffer_growth() {
+        let mut a = LineAssembler::new();
+        for len in [1, 63, 64, 65, 1000, MAX_LINE] {
+            let line: Vec<u8> = (0..len).map(|i| b'a' + (i % 26) as u8).collect();
+            let mut data = line.clone();
+            data.push(b'\n');
+            let events = drive(&mut a, &data);
+            assert_eq!(events.len(), 1, "{len}");
+            match &events[0] {
+                Event::Line(got) => assert_eq!(got, &line, "{len}"),
+                Event::TooLong => panic!("{len}: unexpected TooLong"),
+            }
+        }
+        let mut data = alloc::vec![b'x'; MAX_LINE + 1];
+        data.push(b'\n');
+        assert!(matches!(drive(&mut a, &data)[..], [Event::TooLong]));
     }
 
     #[test]

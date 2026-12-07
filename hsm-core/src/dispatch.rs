@@ -268,7 +268,10 @@ impl<E: EntropySource, M: Monotonic, F: FlashStore> Hsm<E, M, F> {
                         } else {
                             0
                         };
-                        if keyblob.is_some() && attempts >= c.max_retries as usize {
+                        // Spent budget means locked out whether or not the key
+                        // survived: wipe-on-lockout erases it, and that device
+                        // must not come back as an ordinary prodLocked one.
+                        if attempts >= c.max_retries as usize {
                             self.enter_locked_out();
                         } else {
                             self.state = DeviceState::ProdLocked;
@@ -392,7 +395,12 @@ impl<E: EntropySource, M: Monotonic, F: FlashStore> Hsm<E, M, F> {
         let nonce = self.drbg.random_array::<32>();
         let serial = self.drbg.next_u64();
         let valid_after = (now as u64).wrapping_sub(300);
-        let valid_before = (now as u64).wrapping_add((v.duration_ns / 1_000_000_000) as u64);
+        // Certificate times are whole seconds. Round the requested validity
+        // up: truncating turned anything under 1s into a certificate that
+        // expired at issuance (validBefore == now), and shortened "1.5s" to
+        // 1s. Rounding never crosses the 24h cap, which is a whole second.
+        let validity_secs = (v.duration_ns as u64).div_ceil(1_000_000_000);
+        let valid_before = (now as u64).wrapping_add(validity_secs);
 
         let params = CertParams {
             cert_algo: &v.key.cert_algo,
@@ -407,7 +415,12 @@ impl<E: EntropySource, M: Monotonic, F: FlashStore> Hsm<E, M, F> {
             extensions: &v.extensions,
         };
         let ca = self.ca.as_ref().expect("checked above");
-        let line = build_certificate(&params, ca);
+        let Some(ca_pub) = self.ca_pubkey else {
+            return Response::error("CA signer is not initialized; call LoadKeySigner first");
+        };
+        let Some(line) = build_certificate(&params, ca, &ca_pub) else {
+            return Response::error("internal error: certificate signature failed its self-check");
+        };
         Response {
             sign_ssh_key: Some(SigningResponse {
                 signed_key: line,
@@ -983,20 +996,30 @@ impl<E: EntropySource, M: Monotonic, F: FlashStore> Hsm<E, M, F> {
         } else {
             "fail"
         };
-        let drbg = if self.drbg.is_seeded() {
-            "pass"
+        // Health-test the entropy source now (a fresh sample through the RCT
+        // and APT gates) rather than reporting a flag set at boot. A reseed
+        // that fails leaves the DRBG as it was.
+        let drbg_ok = if self.drbg.is_seeded() {
+            self.drbg.reseed(&mut self.entropy).is_ok()
         } else {
-            "fail"
+            self.drbg.seed(&mut self.entropy).is_ok()
         };
-        let flash_ok = storage::CONFIG.read_latest(&mut self.flash).is_ok();
+        let drbg = if drbg_ok { "pass" } else { "fail" };
+        // Every copy of every record checks out against its CRC (or is
+        // erased), and the PIN-attempt log decodes.
+        let flash_ok = [storage::CONFIG, storage::KEY, storage::TIME_FLOOR]
+            .iter()
+            .all(|pair| pair.copies_intact(&mut self.flash) == Ok(true))
+            && pin::count(&mut self.flash).is_ok();
         let flash = if flash_ok { "pass" } else { "fail" };
         let otp = if self.flash.device_secret().is_ok() {
             "pass"
         } else {
             "fail"
         };
-        let ok =
-            ed == "pass" && sha == "pass" && aead == "pass" && flash == "pass" && otp == "pass";
+        let ok = [ed, sha, aead, drbg, flash, otp]
+            .iter()
+            .all(|t| *t == "pass");
         HsmResponse::with(|r| {
             r.self_test = Some(SelfTestResp {
                 ok,
@@ -1383,7 +1406,7 @@ mod tests {
         )
     }
 
-    fn call<F: FlashStore>(hsm: &mut Hsm<MockEntropy, MockClock, F>, json: &str) -> Value {
+    fn call<E: EntropySource, F: FlashStore>(hsm: &mut Hsm<E, MockClock, F>, json: &str) -> Value {
         let out = hsm.process_line(json.as_bytes());
         serde_json::from_slice(&out).expect("response is valid JSON")
     }
@@ -1478,6 +1501,49 @@ mod tests {
         let p = r.position();
         r.skip(4).unwrap();
         u32::from_be_bytes(raw[p..p + 4].try_into().unwrap())
+    }
+
+    /// A signature that does not verify under the recorded CA public key is
+    /// never returned (a signing fault could leak the key through it).
+    #[test]
+    fn sign_withholds_a_signature_that_does_not_verify() {
+        let mut h = boot();
+        call(&mut h, r#"{"hsm":{"init":{"mode":"dev"}}}"#);
+        call(&mut h, r#"{"hsm":{"generateKey":{}}}"#);
+        call(&mut h, r#"{"hsm":{"setTime":{"unixSeconds":1700000000}}}"#);
+        let ok = call(&mut h, &sign_request("1h"));
+        assert!(ok["signSshKey"]["signed_key"].is_string(), "{ok}");
+        // Stand-in for a fault: the live key no longer matches the record.
+        h.ca_pubkey = Some(CaKey::from_seed(&[7u8; 32]).public_bytes());
+        let r = call(&mut h, &sign_request("1h"));
+        assert_eq!(
+            r["error"],
+            "internal error: certificate signature failed its self-check"
+        );
+        assert!(r.get("signSshKey").is_none(), "{r}");
+    }
+
+    #[test]
+    fn sub_second_validity_rounds_up_to_a_usable_certificate() {
+        let mut h = boot();
+        call(&mut h, r#"{"hsm":{"init":{"mode":"dev"}}}"#);
+        let g = call(&mut h, r#"{"hsm":{"generateKey":{}}}"#);
+        let ca_pub = ca_pub_from_line(g["hsm"]["generateKey"]["publicKey"].as_str().unwrap());
+        call(&mut h, r#"{"hsm":{"setTime":{"unixSeconds":1700000000}}}"#);
+        for (validity, secs) in [
+            ("500ms", 1),
+            ("1ns", 1),
+            ("1.5s", 2),
+            ("1s", 1),
+            ("24h", 86400),
+        ] {
+            let resp = call(&mut h, &sign_request(validity));
+            let cert = resp["signSshKey"]["signed_key"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{validity}: {resp}"));
+            let f = verify_and_decode(cert, &ca_pub);
+            assert_eq!(f.valid_before, 1_700_000_000 + secs, "{validity}");
+        }
     }
 
     fn sign_request(validity: &str) -> String {
@@ -1766,6 +1832,34 @@ mod tests {
         let fr = call(&mut h, r#"{"hsm":{"factoryReset":{"confirm":"ERASE"}}}"#);
         assert_eq!(fr["hsm"]["factoryReset"]["ok"], true);
         assert_eq!(h.state(), DeviceState::Uninitialized);
+    }
+
+    /// After wipe-on-lockout the key is gone but the budget is still spent;
+    /// a reboot used to bring the device back as prodLocked.
+    #[test]
+    fn wiped_lockout_is_still_locked_out_after_reboot() {
+        let mut flash = MockFlash::new();
+        {
+            let mut h = Hsm::boot(MockEntropy::new(1), MockClock::new(), &mut flash);
+            call(
+                &mut h,
+                r#"{"hsm":{"init":{"mode":"prod","pin":"hunter2","maxRetries":3,"wipeOnLockout":true}}}"#,
+            );
+            for _ in 0..3 {
+                call(&mut h, r#"{"hsm":{"unlock":{"pin":"nope"}}}"#);
+                advance(&mut h, 1);
+            }
+            assert_eq!(h.state(), DeviceState::LockedOut);
+        }
+        let mut h = Hsm::boot(MockEntropy::new(2), MockClock::new(), &mut flash);
+        let s = call(&mut h, r#"{"hsm":{"status":{}}}"#);
+        assert_eq!(s["hsm"]["status"]["state"], "lockedOut", "{s}");
+        assert_eq!(s["hsm"]["status"]["keyPresent"], false);
+        let fr = call(
+            &mut h,
+            r#"{"hsm":{"factoryReset":{"confirm":"ERASE","pin":"hunter2"}}}"#,
+        );
+        assert_eq!(fr["hsm"]["error"]["code"], "ERR_LOCKED_OUT", "{fr}");
     }
 
     #[test]
@@ -2419,7 +2513,70 @@ mod tests {
         let mut h = boot();
         let r = call(&mut h, r#"{"hsm":{"selfTest":{}}}"#);
         assert_eq!(r["hsm"]["selfTest"]["ok"], true);
-        assert_eq!(r["hsm"]["selfTest"]["tests"]["ed25519Kat"], "pass");
+        for t in [
+            "ed25519Kat",
+            "sha2Kat",
+            "aeadKat",
+            "drbgHealth",
+            "flashCrc",
+            "otpSecret",
+        ] {
+            assert_eq!(r["hsm"]["selfTest"]["tests"][t], "pass", "{t}");
+        }
+    }
+
+    /// Entropy that can be switched to a stuck output after boot.
+    struct SwitchableEntropy {
+        inner: MockEntropy,
+        stuck: bool,
+    }
+
+    impl EntropySource for SwitchableEntropy {
+        fn fill_raw(&mut self, buf: &mut [u8]) -> Result<(), HalError> {
+            if self.stuck {
+                buf.fill(0x55);
+                Ok(())
+            } else {
+                self.inner.fill_raw(buf)
+            }
+        }
+    }
+
+    /// `ok` used to leave out drbgHealth, which itself only reported a flag
+    /// set at boot.
+    #[test]
+    fn self_test_fails_when_the_entropy_source_goes_stuck() {
+        let entropy = SwitchableEntropy {
+            inner: MockEntropy::new(1),
+            stuck: false,
+        };
+        let mut h = Hsm::boot(entropy, MockClock::new(), MockFlash::new());
+        let r = call(&mut h, r#"{"hsm":{"selfTest":{}}}"#);
+        assert_eq!(r["hsm"]["selfTest"]["ok"], true, "{r}");
+        h.entropy.stuck = true;
+        let r = call(&mut h, r#"{"hsm":{"selfTest":{}}}"#);
+        assert_eq!(r["hsm"]["selfTest"]["tests"]["drbgHealth"], "fail");
+        assert_eq!(r["hsm"]["selfTest"]["ok"], false);
+    }
+
+    /// flashCrc used to pass whenever reading the config did not error,
+    /// even with a copy failing its CRC.
+    #[test]
+    fn self_test_reports_a_corrupt_record_copy() {
+        let mut h = boot();
+        call(&mut h, r#"{"hsm":{"init":{"mode":"dev"}}}"#);
+        call(&mut h, r#"{"hsm":{"generateKey":{}}}"#);
+        let r = call(&mut h, r#"{"hsm":{"selfTest":{}}}"#);
+        assert_eq!(r["hsm"]["selfTest"]["tests"]["flashCrc"], "pass", "{r}");
+        // Damage one key copy; the device still loads from the other.
+        let (region, _) = storage::KEY
+            .read_latest_fail_closed_located(&mut h.flash)
+            .unwrap()
+            .unwrap();
+        h.flash.corrupt(region, 20, 0x00);
+        let r = call(&mut h, r#"{"hsm":{"selfTest":{}}}"#);
+        assert_eq!(r["hsm"]["selfTest"]["tests"]["flashCrc"], "fail");
+        assert_eq!(r["hsm"]["selfTest"]["ok"], false);
     }
 
     #[test]

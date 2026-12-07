@@ -18,6 +18,8 @@
 //! so a blob cannot be presented under a different wrap type or paired with a
 //! different public key.
 
+use alloc::vec;
+use alloc::vec::Vec;
 use chacha20poly1305::aead::AeadInOut;
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit};
 use hkdf::Hkdf;
@@ -54,7 +56,7 @@ pub fn pin_kek(
     params: &Argon2Params,
     device_secret: &[u8; 32],
 ) -> Result<Zeroizing<[u8; 32]>, WrapError> {
-    use argon2::{Algorithm, Argon2, Params, Version};
+    use argon2::{Algorithm, Argon2, Block, Params, Version};
     let p = Params::new(
         params.m_cost,
         params.t_cost,
@@ -62,10 +64,14 @@ pub fn pin_kek(
         Some(32),
     )
     .map_err(|_| WrapError::Kdf)?;
+    // Allocate the Argon2 working memory here rather than letting
+    // `hash_password_into` do it: that one frees the blocks (m_cost KiB of
+    // PIN-derived state) without wiping them. These are wiped on drop.
+    let mut blocks: Zeroizing<Vec<Block>> = Zeroizing::new(vec![Block::default(); p.block_count()]);
     let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, p);
     let mut stretched = Zeroizing::new([0u8; 32]);
     argon
-        .hash_password_into(pin, salt, stretched.as_mut_slice())
+        .hash_password_into_with_memory(pin, salt, stretched.as_mut_slice(), blocks.as_mut_slice())
         .map_err(|_| WrapError::Kdf)?;
     let hk = Hkdf::<Sha256>::new(Some(device_secret), stretched.as_slice());
     let mut out = Zeroizing::new([0u8; 32]);
@@ -142,6 +148,32 @@ mod tests {
             t_cost: 2,
             parallelism: 1,
         }
+    }
+
+    /// Deriving with caller-owned (wiped) Argon2 memory must give exactly the
+    /// KEK `hash_password_into` gave, or existing devices could not unlock.
+    #[test]
+    fn pin_kek_matches_the_argon2_reference() {
+        use argon2::{Algorithm, Argon2, Params, Version};
+        let p = params();
+        let salt = [0x33u8; 16];
+        let reference = {
+            let argon = Argon2::new(
+                Algorithm::Argon2id,
+                Version::V0x13,
+                Params::new(p.m_cost, p.t_cost, p.parallelism as u32, Some(32)).unwrap(),
+            );
+            let mut stretched = [0u8; 32];
+            argon
+                .hash_password_into(b"hunter2", &salt, &mut stretched)
+                .unwrap();
+            let hk = Hkdf::<Sha256>::new(Some(&SECRET), &stretched);
+            let mut out = [0u8; 32];
+            hk.expand(b"usbhsm-prod-kek-v2", &mut out).unwrap();
+            out
+        };
+        let kek = pin_kek(b"hunter2", &salt, &p, &SECRET).unwrap();
+        assert_eq!(*kek, reference);
     }
 
     #[test]

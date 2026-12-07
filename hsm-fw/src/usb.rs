@@ -20,6 +20,7 @@ use embassy_usb::class::cdc_acm::{CdcAcmClass, ControlChanged, Receiver, Sender,
 use embassy_usb::driver::EndpointError;
 use embassy_usb::{Builder, Config};
 use static_cell::StaticCell;
+use zeroize::{Zeroize, Zeroizing};
 
 use hsm_core::dispatch::Hsm;
 use hsm_core::lineio::{Event, LineAssembler, TOO_LONG_RESPONSE};
@@ -204,7 +205,8 @@ async fn session<'c, 't, 'f, 'l>(
     led: &mut StatusLed<'l>,
 ) -> Result<(), EndpointError> {
     let mut asm = LineAssembler::new();
-    let mut packet = [0u8; PACKET];
+    // Packets and lines carry PINs: wiped after use and when the session ends.
+    let mut packet = Zeroizing::new([0u8; PACKET]);
     let mut port = PortState::new(rx.dtr());
     loop {
         // Wait for either a packet or a control-line change (DTR/RTS/line
@@ -216,7 +218,7 @@ async fn session<'c, 't, 'f, 'l>(
         // stays in the endpoint buffer, un-acknowledged, until the next
         // `read_packet` call picks it up, and `packet` is only written once
         // the read has completed.
-        let n = match select(rx.read_packet(&mut packet), ctl.control_changed()).await {
+        let n = match select(rx.read_packet(&mut packet[..]), ctl.control_changed()).await {
             Either::First(r) => r?,
             Either::Second(()) => {
                 if port.update(rx.dtr()) {
@@ -233,6 +235,7 @@ async fn session<'c, 't, 'f, 'l>(
         for &b in &packet[..n] {
             match asm.push(b) {
                 Some(Event::Line(line)) => {
+                    let line = Zeroizing::new(line);
                     // A host that closed the port drops DTR; do not serve the
                     // next request in the state the previous opener left, and
                     // drop this line, which may hold bytes from both sides of
@@ -261,7 +264,16 @@ async fn session<'c, 't, 'f, 'l>(
                         Timer::after_millis(80).await;
                         // RP2350 bootrom reboot (datasheet §5.4.8.24):
                         // REBOOT_TYPE_BOOTSEL (0x0002) | NO_RETURN_ON_SUCCESS (0x0100).
-                        embassy_rp::rom_data::reboot(0x0102, 100, 0, 0);
+                        // The delay is 0: the Timer above already drained the
+                        // reply, so the ROM's own delay would only add dead time.
+                        // With NO_RETURN_ON_SUCCESS this returns only on failure
+                        // (non-zero bootrom error code).
+                        if embassy_rp::rom_data::reboot(0x0102, 0, 0, 0) != 0 {
+                            // A failed BOOTSEL reboot is deliberately not fatal:
+                            // keep serving requests in the current state rather
+                            // than resetting or hanging. The host sees the ack
+                            // but no BOOTSEL drive and can retry.
+                        }
                     }
                 }
                 Some(Event::TooLong) => {
@@ -270,6 +282,7 @@ async fn session<'c, 't, 'f, 'l>(
                 None => {}
             }
         }
+        packet.zeroize();
     }
 }
 

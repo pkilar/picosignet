@@ -101,7 +101,11 @@ so only firmware signed with the project boot key ever runs (see
   (e.g. the USB-bootloader glitch and IOActive's laser work). The glitch
   detectors raise the cost of the voltage-glitch class; they do not stop a lab
   with a decapping bench. This is a hobby-grade die, not a certified secure
-  element — treat the OTP binding as a strong deterrent, not an absolute.
+  element — treat the OTP binding as a strong deterrent, not an absolute. A
+  glitch during signing is a separate risk: one faulted Ed25519 signature can
+  give away the CA key. Each certificate signature is therefore verified
+  against the CA public key recorded at key generation before it leaves the
+  device, and a signature that fails is withheld.
 - **Host compromise while unlocked.** Once a production device is unlocked, a
   compromised host can request signatures until it is re-locked or unplugged.
   Mitigate with short validity, host-side rate limiting and audit, and locking
@@ -113,10 +117,24 @@ so only firmware signed with the project boot key ever runs (see
   of uptime), so it cannot pre-mint certificates dated far outside their true
   issuance window. It can still request certificates at the *actual* current
   time for as long as it holds an unlocked session.
+- **Whoever can reach the bridge.** Anyone who can connect to a signer
+  listener can request certificates while the device is unlocked. The default
+  listener is `vsock:5000`, which every guest VM on a hypervisor host can
+  reach, and a non-loopback `tcp:` listener is reachable from any host that
+  can route to it. The bridge logs a startup warning for both but does not
+  refuse them (vsock is the enclave contract); restrict them with the
+  hypervisor or a firewall. Management is off on every listener unless marked
+  `+mgmt`; the packaged management socket lives in the unit's 0750
+  `RuntimeDirectory`, owned by the service's dynamic user, so in practice only
+  root reaches it. Network clients see device failures only as
+  `device unavailable`, without device paths or driver errors.
 - **RAM scraping by code already running on the device.** The OTP secret and
   (while unlocked) the CA seed live in SRAM. With secure boot burned, "code
   already running" means our signed firmware — but a signing-key compromise or
-  a firmware bug is still game over. Keep the boot key offline.
+  a firmware bug is still game over. Keep the boot key offline. To keep what
+  a later memory disclosure could find small, PINs are wiped from the USB
+  packet, the request line and the parsed request once handled, and the
+  Argon2id working memory is wiped after each derivation.
 - **Possession of an unlocked/dev device.** Dev mode signs for whoever holds
   it; that is its purpose. Production mode re-locks on USB reset/suspend and
   when the host closes the serial port (DTR falling edge), so an unlock lasts
@@ -130,6 +148,17 @@ so only firmware signed with the project boot key ever runs (see
   the *online* attempt budget — but each attempt still costs a full Argon2id
   pass against an OTP-bound KEK on the real device, with backoff. The lockout
   is a rate limiter, not the cryptographic boundary.
+- **Config rewrite by flash chip-off (bounded, by design).** The config record
+  (mode, Argon2id cost, `maxRetries`, `wipeOnLockout`) carries a CRC, not a
+  MAC. Someone who rewrites the flash can raise `maxRetries` or clear
+  `wipeOnLockout`, which buys the same extra online guesses as rolling the PIN
+  counter back (above) and nothing more. They cannot lower the Argon2id cost or
+  switch a production device to dev mode to skip the PIN: the key blob is
+  wrapped under a KEK derived with the stored parameters and the OTP secret,
+  with its wrap type and public key as AEAD associated data, so any such edit
+  only makes the key fail to unwrap. A MAC would need a key the attacker
+  cannot read, which on this hardware is the same OTP secret, and would add
+  no protection beyond that.
 - **Supply-chain / board-level implants.** Out of scope.
 - **Wall-clock knowledge after power loss.** The device has neither a
   battery-backed RTC nor authenticated external time. The persistent floor

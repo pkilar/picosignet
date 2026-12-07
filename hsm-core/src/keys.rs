@@ -9,7 +9,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use ed25519_dalek::{Signer, SigningKey};
+use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use rand_core::{CryptoRng, Rng};
 use zeroize::Zeroizing;
 
@@ -71,13 +71,24 @@ impl CaKey {
         self.signing.sign(msg).to_bytes()
     }
 
-    /// The SSH signature blob for `msg`: `string("ssh-ed25519") || string(sig64)`.
-    pub fn signature_blob(&self, msg: &[u8]) -> Vec<u8> {
-        let sig = self.sign(msg);
+    /// The SSH signature blob for `msg`, `string("ssh-ed25519") ||
+    /// string(sig64)`, released only if the signature verifies under
+    /// `expected_pub`, the CA public key recorded when the key was generated.
+    /// A fault during signing (a glitched scalar multiplication, or a
+    /// corrupted copy of the public key that Ed25519 hashes into the
+    /// challenge) can produce a signature from which the private key follows
+    /// once it is published. Verifying against the stored key, not the one
+    /// cached in the signing key, catches both; `None` withholds it.
+    pub fn signature_blob_checked(&self, msg: &[u8], expected_pub: &[u8; 32]) -> Option<Vec<u8>> {
+        let sig = self.signing.sign(msg);
+        VerifyingKey::from_bytes(expected_pub)
+            .ok()?
+            .verify_strict(msg, &sig)
+            .ok()?;
         let mut out = Vec::with_capacity(4 + 11 + 4 + 64);
         put_string(&mut out, b"ssh-ed25519");
-        put_string(&mut out, &sig);
-        out
+        put_string(&mut out, &sig.to_bytes());
+        Some(out)
     }
 }
 

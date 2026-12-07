@@ -8,10 +8,12 @@ package bridge
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"strings"
@@ -28,8 +30,11 @@ const (
 	// defaultMaxConns is the enclave's concurrent-connection limit.
 	defaultMaxConns = 32
 	maxRequest      = 256 * 1024
-	connDeadline    = 5 * time.Second
-	timeSyncEvery   = 5 * time.Minute
+	// maxDeviceLine is the device's own request-line cap (docs/PROTOCOL.md).
+	// The bridge enforces it up front so oversize lines never reach the device.
+	maxDeviceLine = 16384
+	connDeadline  = 5 * time.Second
+	timeSyncEvery = 5 * time.Minute
 
 	// Accept-error backoff bounds: a persistent failure such as EMFILE must
 	// not turn the accept loop into a busy spin.
@@ -93,6 +98,7 @@ func Run(ctx context.Context, conn device.Conn, opts Options) error {
 			return fmt.Errorf("listen %q: %w", spec, err)
 		}
 		listeners = append(listeners, boundListener{Listener: l, allowMgmt: mgmt})
+		warnExposure(raw, l)
 		if mgmt {
 			log.Printf("bridge: listening on %s (management commands allowed)", raw)
 		} else {
@@ -127,6 +133,21 @@ func Run(ctx context.Context, conn device.Conn, opts Options) error {
 	}
 	wg.Wait()
 	return nil
+}
+
+// warnExposure logs a startup warning for listeners that reach beyond the
+// local host, since anyone who can connect can request certificates.
+func warnExposure(spec string, l net.Listener) {
+	switch a := l.Addr().(type) {
+	case *net.TCPAddr:
+		if !a.IP.IsLoopback() {
+			log.Printf("bridge: WARNING: %s is not a loopback address; any host that can reach it can request certificates from the device", spec)
+		}
+	default:
+		if strings.HasPrefix(spec, "vsock:") {
+			log.Printf("bridge: WARNING: %s is a vsock listener; on a hypervisor host every guest VM can connect and request certificates from the device", spec)
+		}
+	}
 }
 
 type bridge struct {
@@ -282,10 +303,14 @@ func (b *bridge) handleConn(ctx context.Context, conn net.Conn, listenerAllowsMg
 
 	scanner := bufio.NewScanner(conn)
 	scanner.Buffer(make([]byte, 0, 64*1024), maxRequest)
+	scanner.Split(splitCompleteLines)
 
 	for {
 		_ = conn.SetReadDeadline(time.Now().Add(connDeadline))
 		if !scanner.Scan() {
+			if errors.Is(scanner.Err(), bufio.ErrTooLong) {
+				rejectOversize(conn)
+			}
 			return
 		}
 		resp := b.forward(ctx, scanner.Bytes(), listenerAllowsMgmt)
@@ -297,6 +322,33 @@ func (b *bridge) handleConn(ctx context.Context, conn net.Conn, listenerAllowsMg
 			return
 		}
 	}
+}
+
+// splitCompleteLines is bufio.ScanLines minus the final-token rule: bytes
+// without a terminating newline are discarded, never delivered. Otherwise a
+// read timeout or a client that disconnects mid-line would hand the partial
+// request to the device as if it were complete.
+func splitCompleteLines(data []byte, atEOF bool) (int, []byte, error) {
+	if i := bytes.IndexByte(data, '\n'); i >= 0 {
+		return i + 1, bytes.TrimSuffix(data[:i], []byte("\r")), nil
+	}
+	if atEOF {
+		return len(data), nil, nil
+	}
+	return 0, nil, nil
+}
+
+// rejectOversize tells the client why it is being disconnected, then drains a
+// bounded amount of its remaining input so closing with unread data does not
+// RST the connection before the client has read the error.
+func rejectOversize(conn net.Conn) {
+	_ = conn.SetWriteDeadline(time.Now().Add(time.Second))
+	_, _ = conn.Write(append(errorLine(fmt.Sprintf("request too large (max %d bytes)", maxRequest)), '\n'))
+	if cw, ok := conn.(interface{ CloseWrite() error }); ok {
+		_ = cw.CloseWrite()
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(time.Second))
+	_, _ = io.Copy(io.Discard, io.LimitReader(conn, 1<<20))
 }
 
 // forward applies the management firewall, then relays the line to the
@@ -323,9 +375,14 @@ func (b *bridge) forward(ctx context.Context, line []byte, listenerAllowsMgmt bo
 			return errorLine("json.Unmarshal failed: " + err.Error())
 		}
 	}
+	if len(req) > maxDeviceLine {
+		return errorLine(fmt.Sprintf("request too large (max %d bytes)", maxDeviceLine))
+	}
 	resp, err := b.conn.RoundTrip(ctx, req)
 	if err != nil {
-		return errorLine(fmt.Sprintf("device error: %v", err))
+		// Detail (device paths, link state) stays in the log, not on the wire.
+		log.Printf("bridge: device error: %v", err)
+		return errorLine("device unavailable")
 	}
 	return resp
 }
@@ -353,9 +410,33 @@ func (b *bridge) syncTime(ctx context.Context) {
 	}
 	cctx, cancel := context.WithTimeout(ctx, connDeadline)
 	defer cancel()
-	if _, err := b.conn.RoundTrip(cctx, line); err != nil {
+	resp, err := b.conn.RoundTrip(cctx, line)
+	if err != nil {
 		log.Printf("bridge: time sync failed: %v", err)
+		return
 	}
+	var r hsmproto.Response
+	switch {
+	case json.Unmarshal(resp, &r) != nil:
+		log.Printf("bridge: time sync: unparseable device reply: %s", clip(resp))
+	case r.Error != nil:
+		log.Printf("bridge: time sync rejected: %q", *r.Error)
+	case r.Hsm == nil:
+		log.Printf("bridge: time sync: empty device reply: %s", clip(resp))
+	case r.Hsm.Error != nil:
+		log.Printf("bridge: time sync rejected: %q: %q", r.Hsm.Error.Code, r.Hsm.Error.Message)
+	case r.Hsm.SetTime == nil || !r.Hsm.SetTime.Ok:
+		log.Printf("bridge: time sync not acknowledged: %s", clip(resp))
+	}
+}
+
+// clip quotes a device reply for logging, bounded in length.
+func clip(b []byte) string {
+	const limit = 200
+	if len(b) > limit {
+		return fmt.Sprintf("%q...", b[:limit])
+	}
+	return fmt.Sprintf("%q", b)
 }
 
 func errorLine(msg string) []byte {
