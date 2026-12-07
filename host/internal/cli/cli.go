@@ -4,6 +4,7 @@ package cli
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -17,6 +18,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/pkilar/cerberus/messages"
 	"golang.org/x/crypto/ssh"
@@ -154,19 +157,19 @@ func sendHsm(conn device.Conn, req *hsmproto.Request, timeout time.Duration) (*h
 	}
 	var resp hsmproto.Response
 	if err := json.Unmarshal(raw, &resp); err != nil {
-		return nil, fmt.Errorf("decoding response: %w (%q)", err, raw)
+		return nil, fmt.Errorf("decoding response: %w (%s)", err, safeText(string(raw)))
 	}
 	if resp.Error != nil {
-		return nil, fmt.Errorf("device: %s", *resp.Error)
+		return nil, fmt.Errorf("device: %s", safeText(*resp.Error))
 	}
 	if resp.Hsm == nil {
-		return nil, fmt.Errorf("empty response: %q", raw)
+		return nil, fmt.Errorf("empty response: %s", safeText(string(raw)))
 	}
 	if e := resp.Hsm.Error; e != nil {
 		if e.RemainingAttempts != nil {
-			return nil, fmt.Errorf("%s: %s (%d attempts remaining)", e.Code, e.Message, *e.RemainingAttempts)
+			return nil, fmt.Errorf("%s: %s (%d attempts remaining)", safeText(e.Code), safeText(e.Message), *e.RemainingAttempts)
 		}
-		return nil, fmt.Errorf("%s: %s", e.Code, e.Message)
+		return nil, fmt.Errorf("%s: %s", safeText(e.Code), safeText(e.Message))
 	}
 	return resp.Hsm, nil
 }
@@ -209,6 +212,93 @@ func readSecret(prompt string) (string, error) {
 		return "", errors.New("no PIN available on stdin")
 	}
 	return line, nil
+}
+
+// ---- device output hygiene ------------------------------------------------
+
+// malformedReply reports a reply that is well-formed JSON but lacks the body
+// the request called for.
+func malformedReply(cmd string) error {
+	return fmt.Errorf("malformed device reply: missing %q response body", cmd)
+}
+
+// safeText renders a device-supplied string for a terminal or log: C0/C1
+// controls, DEL, bidirectional overrides/isolates, line/paragraph separators
+// and invalid UTF-8 are replaced by visible escapes, so a hostile or corrupt
+// device cannot forge extra lines or reorder displayed text.
+func safeText(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		switch {
+		case r == utf8.RuneError && size == 1:
+			fmt.Fprintf(&b, `\x%02x`, s[i])
+		case r == '\\':
+			b.WriteString(`\\`)
+		case r == ' ':
+			b.WriteByte(' ')
+		case unicode.IsControl(r), !unicode.IsPrint(r), isBidiControl(r):
+			if r > 0xffff {
+				fmt.Fprintf(&b, `\U%08x`, r)
+			} else {
+				fmt.Fprintf(&b, `\u%04x`, r)
+			}
+		default:
+			b.WriteRune(r)
+		}
+		i += size
+	}
+	return b.String()
+}
+
+func isBidiControl(r rune) bool {
+	return (r >= 0x202a && r <= 0x202e) || (r >= 0x2066 && r <= 0x2069) ||
+		r == 0x200e || r == 0x200f || r == 0x061c
+}
+
+// parseSingleKey parses an authorized_keys-format line that must hold exactly
+// one public key: no options, no further lines, no trailing data.
+func parseSingleKey(raw string) (ssh.PublicKey, string, error) {
+	trimmed := strings.TrimRight(raw, "\r\n")
+	if strings.ContainsAny(trimmed, "\r\n") {
+		return nil, "", errors.New("device public key spans multiple lines")
+	}
+	key, comment, opts, rest, err := ssh.ParseAuthorizedKey([]byte(trimmed))
+	if err != nil {
+		return nil, "", fmt.Errorf("device returned an unparseable public key: %w", err)
+	}
+	if len(opts) != 0 {
+		return nil, "", errors.New("device public key carries options")
+	}
+	if len(bytes.TrimSpace(rest)) != 0 {
+		return nil, "", errors.New("device public key has trailing data")
+	}
+	return key, comment, nil
+}
+
+// canonicalPublicKey re-encodes a device-supplied public key as a single
+// authorized_keys line. The device's comment is kept only when it is printable
+// ASCII without spaces. Operators redirect this output into
+// TrustedUserCAKeys, so nothing the device sent may survive unvalidated.
+func canonicalPublicKey(raw string) (string, error) {
+	key, comment, err := parseSingleKey(raw)
+	if err != nil {
+		return "", err
+	}
+	line := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(key)))
+	if comment != "" && isPlainToken(comment) {
+		line += " " + comment
+	}
+	return line, nil
+}
+
+func isPlainToken(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] <= ' ' || s[i] >= 0x7f {
+			return false
+		}
+	}
+	return true
 }
 
 // ---- commands -------------------------------------------------------------
@@ -282,7 +372,10 @@ func cmdInit(args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("initialized in %s mode\n", body.Init.Mode)
+	if body.Init == nil {
+		return malformedReply("init")
+	}
+	fmt.Printf("initialized in %s mode\n", safeText(body.Init.Mode))
 	return nil
 }
 
@@ -302,7 +395,14 @@ func cmdGenerateKey(args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Println(body.GenerateKey.PublicKey)
+	if body.GenerateKey == nil {
+		return malformedReply("generateKey")
+	}
+	line, err := canonicalPublicKey(body.GenerateKey.PublicKey)
+	if err != nil {
+		return err
+	}
+	fmt.Println(line)
 	return nil
 }
 
@@ -321,7 +421,14 @@ func cmdPubkey(args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Println(body.GetPublicKey.PublicKey)
+	if body.GetPublicKey == nil {
+		return malformedReply("getPublicKey")
+	}
+	line, err := canonicalPublicKey(body.GetPublicKey.PublicKey)
+	if err != nil {
+		return err
+	}
+	fmt.Println(line)
 	return nil
 }
 
@@ -388,16 +495,19 @@ func cmdStatus(args []string) error {
 		return err
 	}
 	s := body.Status
-	fmt.Printf("state:        %s\n", s.State)
-	fmt.Printf("mode:         %s\n", s.Mode)
+	if s == nil {
+		return malformedReply("status")
+	}
+	fmt.Printf("state:        %s\n", safeText(s.State))
+	fmt.Printf("mode:         %s\n", safeText(s.Mode))
 	fmt.Printf("key present:  %t\n", s.KeyPresent)
 	fmt.Printf("unlocked:     %t\n", s.Unlocked)
 	fmt.Printf("clock set:    %t\n", s.ClockSet)
 	if s.RetryRemaining != nil {
 		fmt.Printf("retries left: %d\n", *s.RetryRemaining)
 	}
-	fmt.Printf("firmware:     %s\n", s.FwVersion)
-	fmt.Printf("serial:       %s\n", s.Serial)
+	fmt.Printf("firmware:     %s\n", safeText(s.FwVersion))
+	fmt.Printf("serial:       %s\n", safeText(s.Serial))
 	fmt.Printf("otp secret:   %t\n", s.OtpSecret)
 	fmt.Printf("glitch det:   %t\n", s.GlitchArmed)
 	fmt.Printf("secure boot:  %t\n", s.SecureBoot)
@@ -574,8 +684,12 @@ func cmdSelfTest(args []string) error {
 		return err
 	}
 	st := body.SelfTest
+	if st == nil {
+		return malformedReply("selfTest")
+	}
 	fmt.Printf("device self-test: ok=%t ed25519=%s sha2=%s aead=%s drbg=%s flash=%s otp=%s\n",
-		st.Ok, st.Tests.Ed25519Kat, st.Tests.Sha2Kat, st.Tests.AeadKat, st.Tests.DrbgHealth, st.Tests.FlashCrc, st.Tests.OtpSecret)
+		st.Ok, safeText(st.Tests.Ed25519Kat), safeText(st.Tests.Sha2Kat), safeText(st.Tests.AeadKat),
+		safeText(st.Tests.DrbgHealth), safeText(st.Tests.FlashCrc), safeText(st.Tests.OtpSecret))
 	if !st.Ok {
 		return errors.New("on-device self-test failed")
 	}
@@ -585,7 +699,10 @@ func cmdSelfTest(args []string) error {
 	if err != nil {
 		return fmt.Errorf("getting CA public key: %w", err)
 	}
-	caPub, _, _, _, err := ssh.ParseAuthorizedKey([]byte(pkBody.GetPublicKey.PublicKey))
+	if pkBody.GetPublicKey == nil {
+		return malformedReply("getPublicKey")
+	}
+	caPub, _, err := parseSingleKey(pkBody.GetPublicKey.PublicKey)
 	if err != nil {
 		return fmt.Errorf("parsing CA public key: %w", err)
 	}
@@ -626,7 +743,7 @@ func cmdSelfTest(args []string) error {
 		return fmt.Errorf("decoding sign response: %w", err)
 	}
 	if signResp.Error != nil {
-		return fmt.Errorf("signing: %s", *signResp.Error)
+		return fmt.Errorf("signing: %s", safeText(*signResp.Error))
 	}
 	if signResp.SignSshKey == nil || signResp.SignSshKey.SignedKey == "" {
 		return errors.New("no certificate in response")
