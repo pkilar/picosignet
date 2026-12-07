@@ -26,6 +26,17 @@ func TestOpenDeviceBridgeAndPortExclusive(t *testing.T) {
 	}
 }
 
+func TestOpenDeviceSerialExclusive(t *testing.T) {
+	for _, c := range []*commonFlags{
+		{port: "/dev/ttyACM0", serial: "abcd"},
+		{bridge: "unix:/tmp/x.sock", serial: "abcd"},
+	} {
+		if _, err := openDevice(c); err == nil || !strings.Contains(err.Error(), "mutually exclusive") {
+			t.Errorf("%+v: got %v, want mutually exclusive error", c, err)
+		}
+	}
+}
+
 func TestOpenDeviceBridgeRejectsBadSpec(t *testing.T) {
 	if _, err := openDevice(&commonFlags{bridge: "vsock:5000"}); err == nil {
 		t.Fatal("expected error for unsupported bridge scheme")

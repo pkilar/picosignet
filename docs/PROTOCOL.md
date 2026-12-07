@@ -137,7 +137,7 @@ Legacy wire requests containing `force:true` have no authorization effect.
 `status` payload: `state` (`uninitialized`/`devReady`/`prodLocked`/`prodReady`/
 `lockedOut`/`storageFault`), `mode`, `keyPresent`, `unlocked`, `clockSet`, `unixSeconds`,
 `uptimeMs`, `retryRemaining` (prod), `fwVersion`, `serial` (chip id hex, from
-OTP), `heapFreeBytes`, plus the security posture: `otpSecret` (per-device
+OTP; also the USB serial number), `heapFreeBytes`, plus the security posture: `otpSecret` (per-device
 wrapping secret present and loaded), `glitchArmed` (voltage-glitch detectors
 armed), `secureBoot` (bootrom signed-boot enforcement burned), `glitchReset`
 (the last chip reset was a glitch-detector trigger). The simulator reports

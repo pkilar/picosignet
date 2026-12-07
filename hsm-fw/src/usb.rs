@@ -62,6 +62,26 @@ impl embassy_usb::Handler for ResetHandler {
     }
 }
 
+/// USB serial number: lowercase hex of the 8-byte chip id, identical to the
+/// `status.serial` string `hsm-core` derives from `unique_id()` (big-endian
+/// bytes of `get_chipid()`, all zeros if the OTP read fails, the same fallback
+/// as `EmbassyFlash::new`). Lets the OS and host tooling tell units apart.
+fn usb_serial() -> &'static str {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    static SERIAL: StaticCell<[u8; 16]> = StaticCell::new();
+    let id = embassy_rp::otp::get_chipid()
+        .map(u64::to_be_bytes)
+        .unwrap_or([0u8; 8]);
+    let buf = SERIAL.init([b'0'; 16]);
+    for (i, b) in id.iter().enumerate() {
+        buf[2 * i] = HEX[(b >> 4) as usize];
+        buf[2 * i + 1] = HEX[(b & 0xf) as usize];
+    }
+    // The buffer is pure ASCII hex, so this cannot fail; the fallback only
+    // keeps the path panic-free.
+    core::str::from_utf8(buf).unwrap_or("0000000000000000")
+}
+
 /// Build the USB device + status LED and run them with the protocol loop.
 pub async fn run(_spawner: Spawner, p: Peripherals) {
     // GPIO15 is sampled only once, during boot. Its boot-latched value is a
@@ -91,7 +111,7 @@ pub async fn run(_spawner: Spawner, p: Peripherals) {
     let mut config = Config::new(0x1209, 0x000A);
     config.manufacturer = Some("PicoSignet");
     config.product = Some("PicoSignet");
-    config.serial_number = Some("picosignet-0");
+    config.serial_number = Some(usb_serial());
     config.max_power = 100;
     config.max_packet_size_0 = PACKET as u8;
     config.device_class = 0xEF;

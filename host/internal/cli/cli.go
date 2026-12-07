@@ -101,7 +101,9 @@ factory-reset  erase all keys and config (destructive; prompts for the PIN
 reboot-bootloader  reset the device into the USB bootloader (for reflashing;
                prompts for the PIN in prod mode; recovery requires GPIO15 low at reset)
 
-Common flags: --port <path> (default: auto-discover), --timeout <dur>,
+Common flags: --port <path> (default: auto-discover; refuses to guess if several
+              devices are attached), --serial <hex> (pick one by USB serial),
+              --timeout <dur>,
               --bridge unix:PATH|tcp:HOST:PORT (use a running bridge's +mgmt
               listener instead of the serial port; exclusive with --port)
 `)
@@ -111,6 +113,7 @@ Common flags: --port <path> (default: auto-discover), --timeout <dur>,
 
 type commonFlags struct {
 	port    string
+	serial  string
 	bridge  string
 	timeout time.Duration
 }
@@ -119,6 +122,7 @@ type commonFlags struct {
 func bindSerial(fs *flag.FlagSet) *commonFlags {
 	c := &commonFlags{}
 	fs.StringVar(&c.port, "port", "", "serial device path (default: auto-discover)")
+	fs.StringVar(&c.serial, "serial", "", "USB serial (hex, as shown by `status`) selecting one device when several are attached")
 	fs.DurationVar(&c.timeout, "timeout", device.DefaultTimeout, "per-request timeout")
 	return c
 }
@@ -134,12 +138,15 @@ func bindCommon(fs *flag.FlagSet) *commonFlags {
 
 func openDevice(c *commonFlags) (device.Conn, error) {
 	if c.bridge != "" {
-		if c.port != "" {
-			return nil, errors.New("--bridge and --port are mutually exclusive")
+		if c.port != "" || c.serial != "" {
+			return nil, errors.New("--bridge is mutually exclusive with --port and --serial")
 		}
 		return device.DialBridge(c.bridge, c.timeout)
 	}
-	return device.Open(c.port, c.timeout)
+	if c.port != "" && c.serial != "" {
+		return nil, errors.New("--port and --serial are mutually exclusive")
+	}
+	return device.OpenSerial(c.port, c.serial, c.timeout)
 }
 
 // sendHsm round-trips one management request and returns the response body,

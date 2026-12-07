@@ -16,8 +16,11 @@ make flash
 ```
 
 The device enumerates as a USB CDC-ACM serial port (`1209:000A`, product
-`PicoSignet`), discoverable at `/dev/serial/by-id/*PicoSignet*`. All `PicoSignet` commands
-accept `--port <path>` to override auto-discovery.
+`PicoSignet`), discoverable at `/dev/serial/by-id/*PicoSignet*`. The USB serial number is
+the 16-character lowercase hex chip ID, identical to `status.serial`. All `PicoSignet`
+commands accept `--port <path>` to override auto-discovery, or `--serial <hex>` to pick
+one of several attached devices; with more than one attached and neither flag, discovery
+refuses and lists each port with its serial.
 
 **First boot self-provisions the OTP device secret** (see
 `FLASH_LAYOUT.md`): the firmware burns a TRNG-generated 32-byte secret into an
