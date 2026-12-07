@@ -130,6 +130,17 @@ so only firmware signed with the project boot key ever runs (see
   the *online* attempt budget — but each attempt still costs a full Argon2id
   pass against an OTP-bound KEK on the real device, with backoff. The lockout
   is a rate limiter, not the cryptographic boundary.
+- **Config rewrite by flash chip-off (bounded, by design).** The config record
+  (mode, Argon2id cost, `maxRetries`, `wipeOnLockout`) carries a CRC, not a
+  MAC. Someone who rewrites the flash can raise `maxRetries` or clear
+  `wipeOnLockout`, which buys the same extra online guesses as rolling the PIN
+  counter back (above) and nothing more. They cannot lower the Argon2id cost or
+  switch a production device to dev mode to skip the PIN: the key blob is
+  wrapped under a KEK derived with the stored parameters and the OTP secret,
+  with its wrap type and public key as AEAD associated data, so any such edit
+  only makes the key fail to unwrap. A MAC would need a key the attacker
+  cannot read, which on this hardware is the same OTP secret, and would add
+  no protection beyond that.
 - **Supply-chain / board-level implants.** Out of scope.
 - **Wall-clock knowledge after power loss.** The device has neither a
   battery-backed RTC nor authenticated external time. The persistent floor
