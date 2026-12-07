@@ -1405,6 +1405,35 @@ mod tests {
         )
     }
 
+    /// A subject key whose length prefix is near `u32::MAX` must come back as
+    /// a parse error through the same entry point a USB host reaches. On a
+    /// 32-bit target (like the device) the reader used to overflow here and
+    /// panic; CI runs this suite on i686 to keep that covered.
+    #[test]
+    fn sign_rejects_huge_key_length_prefix() {
+        let mut h = boot();
+        call(&mut h, r#"{"hsm":{"init":{"mode":"dev"}}}"#);
+        call(&mut h, r#"{"hsm":{"generateKey":{}}}"#);
+        call(&mut h, r#"{"hsm":{"setTime":{"unixSeconds":1700000000}}}"#);
+        for len in [u32::MAX, 0x8000_0000] {
+            let mut blob = Vec::new();
+            put_string(&mut blob, b"ssh-ed25519");
+            blob.extend_from_slice(&len.to_be_bytes());
+            blob.extend_from_slice(&[0x11u8; 32]);
+            let req = format!(
+                r#"{{"signSshKey":{{"ssh_key":"ssh-ed25519 {}","key_id":"kid","principals":["alice"],"validity":"1h"}}}}"#,
+                b64_encode(&blob)
+            );
+            let resp = call(&mut h, &req);
+            assert_eq!(
+                resp["error"], "failed to parse public key: invalid authorized key",
+                "len {len:#x}: {resp}"
+            );
+        }
+        // The device still answers afterwards.
+        assert!(call(&mut h, &sign_request("1h"))["signSshKey"].is_object());
+    }
+
     #[test]
     fn dev_lifecycle_and_signature() {
         let mut h = boot();
