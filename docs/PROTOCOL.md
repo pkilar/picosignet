@@ -8,7 +8,9 @@ spec.
 
 - One JSON object per line, terminated by `\n` (0x0A), UTF-8. A line that is
   not a JSON object (an array, for example) is answered with
-  `{"error":"json.Unmarshal failed: request must be a JSON object"}`.
+  `{"error":"json.Unmarshal failed: request must be a JSON object"}`. The
+  same holds one level down: each request variant (`signSshKey`, `hsm`, ...)
+  and each `hsm` command is a JSON object or `null` (absent), never an array.
 - Request = exactly one variant set (see below). The device rejects a line with
   more than one signer-path/`hsm` variant.
 - The device caps a request line at **16 KiB** (the enclave caps at 256 KiB —

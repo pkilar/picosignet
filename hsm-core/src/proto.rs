@@ -10,7 +10,51 @@
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::fmt;
+use core::marker::PhantomData;
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{Deserializer, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
+
+/// Deserialize an optional request variant or command from a JSON object
+/// (or `null`, meaning absent) and nothing else. serde's derived
+/// `Deserialize` would also fill a struct from a JSON array by field
+/// position, so `{"hsm":{"factoryReset":["ERASE"]}}` was a factory reset.
+/// The protocol never sends arrays here, and a front end that inspects
+/// requests by key would not look inside one.
+fn object_only<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct ObjectOnly<T>(PhantomData<T>);
+
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for ObjectOnly<T> {
+        type Value = Option<T>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a JSON object")
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D2: Deserializer<'de>>(self, d: D2) -> Result<Self::Value, D2::Error> {
+            d.deserialize_map(self)
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+            T::deserialize(MapAccessDeserializer::new(map)).map(Some)
+        }
+    }
+
+    d.deserialize_option(ObjectOnly(PhantomData))
+}
 
 // ===========================================================================
 // Top-level request envelope
@@ -19,15 +63,19 @@ use serde::{Deserialize, Serialize};
 /// One request. Exactly one variant must be set (enforced in dispatch).
 #[derive(Debug, Default, Deserialize)]
 pub struct Request {
-    #[serde(rename = "loadKeySigner", default)]
+    #[serde(rename = "loadKeySigner", default, deserialize_with = "object_only")]
     pub load_key_signer: Option<LoadKeySignerRequest>,
-    #[serde(rename = "signSshKey", default)]
+    #[serde(rename = "signSshKey", default, deserialize_with = "object_only")]
     pub sign_ssh_key: Option<EnclaveSigningRequest>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "object_only")]
     pub ping: Option<PingRequest>,
-    #[serde(rename = "getEnclaveMetrics", default)]
+    #[serde(
+        rename = "getEnclaveMetrics",
+        default,
+        deserialize_with = "object_only"
+    )]
     pub get_enclave_metrics: Option<GetEnclaveMetricsRequest>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "object_only")]
     pub hsm: Option<HsmRequest>,
 }
 
@@ -156,29 +204,29 @@ pub struct EnclaveMemoryStats {
 /// Management request. Exactly one command must be set (enforced in dispatch).
 #[derive(Debug, Default, Deserialize)]
 pub struct HsmRequest {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "object_only")]
     pub init: Option<InitReq>,
-    #[serde(rename = "generateKey", default)]
+    #[serde(rename = "generateKey", default, deserialize_with = "object_only")]
     pub generate_key: Option<GenerateKeyReq>,
-    #[serde(rename = "getPublicKey", default)]
+    #[serde(rename = "getPublicKey", default, deserialize_with = "object_only")]
     pub get_public_key: Option<EmptyReq>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "object_only")]
     pub unlock: Option<UnlockReq>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "object_only")]
     pub lock: Option<EmptyReq>,
-    #[serde(rename = "setTime", default)]
+    #[serde(rename = "setTime", default, deserialize_with = "object_only")]
     pub set_time: Option<SetTimeReq>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "object_only")]
     pub status: Option<EmptyReq>,
-    #[serde(rename = "changePin", default)]
+    #[serde(rename = "changePin", default, deserialize_with = "object_only")]
     pub change_pin: Option<ChangePinReq>,
-    #[serde(rename = "addEntropy", default)]
+    #[serde(rename = "addEntropy", default, deserialize_with = "object_only")]
     pub add_entropy: Option<AddEntropyReq>,
-    #[serde(rename = "selfTest", default)]
+    #[serde(rename = "selfTest", default, deserialize_with = "object_only")]
     pub self_test: Option<EmptyReq>,
-    #[serde(rename = "factoryReset", default)]
+    #[serde(rename = "factoryReset", default, deserialize_with = "object_only")]
     pub factory_reset: Option<FactoryResetReq>,
-    #[serde(rename = "rebootBootloader", default)]
+    #[serde(rename = "rebootBootloader", default, deserialize_with = "object_only")]
     pub reboot_bootloader: Option<RebootBootloaderReq>,
 }
 

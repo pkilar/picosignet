@@ -1619,6 +1619,39 @@ mod tests {
         assert_eq!(s["hsm"]["status"]["state"], "devReady");
     }
 
+    /// The same positional fill one level down: each variant and command is
+    /// an object, never an array.
+    #[test]
+    fn nested_commands_must_be_json_objects() {
+        let mut h = boot();
+        call(&mut h, r#"{"hsm":{"init":{"mode":"dev"}}}"#);
+        let g = call(&mut h, r#"{"hsm":{"generateKey":{}}}"#);
+        let ca_line = g["hsm"]["generateKey"]["publicKey"].clone();
+
+        for line in [
+            r#"{"hsm":{"factoryReset":["ERASE"]}}"#,
+            r#"{"hsm":{"generateKey":[true]}}"#,
+            r#"{"hsm":[null,{"force":true}]}"#,
+            r#"{"hsm":{"status":[]}}"#,
+            r#"{"signSshKey":["ssh-ed25519 AAAA","id",["root"],"1h"]}"#,
+            r#"{"ping":[]}"#,
+        ] {
+            let r = call(&mut h, line);
+            let err = r["error"].as_str().unwrap_or_default();
+            assert!(
+                err.starts_with("json.Unmarshal failed: invalid type: sequence"),
+                "line {line}: {r}"
+            );
+        }
+        assert_eq!(h.state(), DeviceState::DevReady);
+        let p = call(&mut h, r#"{"hsm":{"getPublicKey":{}}}"#);
+        assert_eq!(p["hsm"]["getPublicKey"]["publicKey"], ca_line);
+
+        // `null` still means absent, as before.
+        let s = call(&mut h, r#"{"ping":null,"hsm":{"lock":null,"status":{}}}"#);
+        assert_eq!(s["hsm"]["status"]["state"], "devReady", "{s}");
+    }
+
     #[test]
     fn prod_lifecycle_unlock_lock() {
         let mut h = boot();
