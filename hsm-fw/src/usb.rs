@@ -15,7 +15,7 @@ use embassy_rp::pio_programs::ws2812::{PioWs2812, PioWs2812Program};
 use embassy_rp::trng::{InterruptHandler as TrngInterruptHandler, Trng};
 use embassy_rp::usb::{Driver, InterruptHandler as UsbInterruptHandler};
 use embassy_rp::Peripherals;
-use embassy_time::Timer;
+use embassy_time::{with_timeout, Duration, Timer};
 use embassy_usb::class::cdc_acm::{CdcAcmClass, ControlChanged, Receiver, Sender, State};
 use embassy_usb::driver::EndpointError;
 use embassy_usb::{Builder, Config};
@@ -306,12 +306,32 @@ async fn write_framed<'d>(
         buf[idx] = b;
         idx += 1;
         if idx == PACKET {
-            class.write_packet(&buf).await?;
+            write_packet_timeout(class, &buf).await?;
             idx = 0;
         }
     }
     if idx > 0 {
-        class.write_packet(&buf[..idx]).await?;
+        write_packet_timeout(class, &buf[..idx]).await?;
     }
     Ok(())
+}
+
+/// Longest a single IN packet may stay unacknowledged before the host is
+/// considered stalled.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// `write_packet` with a deadline. A host that stops reading would otherwise
+/// block the device forever in whatever state (possibly unlocked) it is in. On
+/// timeout this returns `EndpointError::Disabled` ("endpoint not usable"), so
+/// the session ends and the end-of-session relock runs. Cancelling the write
+/// is safe: the embassy-rp IN endpoint `write` only touches the hardware
+/// buffer after its wait completes, and the session is torn down afterwards.
+async fn write_packet_timeout<'d>(
+    class: &mut Sender<'d, Driver<'d, USB>>,
+    data: &[u8],
+) -> Result<(), EndpointError> {
+    match with_timeout(WRITE_TIMEOUT, class.write_packet(data)).await {
+        Ok(r) => r,
+        Err(_) => Err(EndpointError::Disabled),
+    }
 }
