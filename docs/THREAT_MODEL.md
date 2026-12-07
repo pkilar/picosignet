@@ -120,7 +120,10 @@ so only firmware signed with the project boot key ever runs (see
 - **RAM scraping by code already running on the device.** The OTP secret and
   (while unlocked) the CA seed live in SRAM. With secure boot burned, "code
   already running" means our signed firmware — but a signing-key compromise or
-  a firmware bug is still game over. Keep the boot key offline.
+  a firmware bug is still game over. Keep the boot key offline. To keep what
+  a later memory disclosure could find small, PINs are wiped from the USB
+  packet, the request line and the parsed request once handled, and the
+  Argon2id working memory is wiped after each derivation.
 - **Possession of an unlocked/dev device.** Dev mode signs for whoever holds
   it; that is its purpose. Production mode re-locks on USB reset/suspend and
   when the host closes the serial port (DTR falling edge), so an unlock lasts

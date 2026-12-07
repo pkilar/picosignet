@@ -31,10 +31,10 @@ ed25519-dalek = { version = "3", default-features = false, features = ["alloc", 
 sha2 = { version = "0.11", default-features = false }
 hkdf = { version = "0.13", default-features = false }
 chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc"] }
-argon2 = { version = "0.6", default-features = false, features = ["alloc"] }
+argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
 rand_core = { version = "0.10", default-features = false }
 rand_chacha = { version = "0.10", default-features = false }
-zeroize = { version = "1", default-features = false, features = ["derive"] }
+zeroize = { version = "1", default-features = false, features = ["alloc", "derive"] }
 base64 = { version = "0.23", default-features = false, features = ["alloc"] }
 crc = "3"
 p256 = { version = "0.14", default-features = false, features = ["arithmetic"] }
