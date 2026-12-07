@@ -32,6 +32,11 @@ pub fn count<F: FlashStore>(f: &mut F) -> Result<usize, HalError> {
 
 /// Record one attempt by clearing the next byte; returns the new attempt count.
 /// Must be called and confirmed *before* deriving the KEK.
+///
+/// The tick is read back before this returns. A program that reports success
+/// without changing the flash (a write-protected sector, a glitched write; the
+/// RP2350 ROM flash routines return no status at all) would otherwise leave
+/// the counter where it was, and every guess would be free.
 pub fn tick<F: FlashStore>(f: &mut F) -> Result<usize, HalError> {
     let n = count(f)?;
     if n >= SECTOR_LEN {
@@ -42,7 +47,11 @@ pub fn tick<F: FlashStore>(f: &mut F) -> Result<usize, HalError> {
     let mut page = [0xFFu8; PAGE_LEN];
     page[within] = 0x00;
     f.program(Region::PinCounter, page_idx * PAGE_LEN, &page)?;
-    Ok(n + 1)
+    let confirmed = count(f)?;
+    if confirmed <= n {
+        return Err(HalError::Flash);
+    }
+    Ok(confirmed)
 }
 
 /// Reset the counter to zero (on a correct unlock).
@@ -74,6 +83,17 @@ mod tests {
         assert_eq!(count(&mut f).unwrap(), 2);
         reset(&mut f).unwrap();
         assert_eq!(count(&mut f).unwrap(), 0);
+    }
+
+    #[test]
+    fn tick_that_does_not_stick_is_an_error() {
+        let mut f = MockFlash::new();
+        assert_eq!(tick(&mut f).unwrap(), 1);
+        f.set_silent_program_drop(Some(Region::PinCounter));
+        assert_eq!(tick(&mut f), Err(HalError::Flash));
+        assert_eq!(count(&mut f).unwrap(), 1);
+        f.set_silent_program_drop(None);
+        assert_eq!(tick(&mut f).unwrap(), 2);
     }
 
     #[test]

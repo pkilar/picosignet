@@ -25,6 +25,9 @@ pub struct MockFlash {
     erase_fault: bool,
     /// Region whose reads fail, for fail-closed boot/storage tests.
     read_fault: Option<Region>,
+    /// Region whose programs report success but change nothing, like a NOR
+    /// chip whose block-protect bits cover the sector.
+    silent_program_drop: Option<Region>,
 }
 
 /// Fixed mock OTP device secret (32 bytes). Deterministic so golden and
@@ -52,6 +55,7 @@ impl MockFlash {
             device_secret: Ok(MOCK_DEVICE_SECRET),
             erase_fault: false,
             read_fault: None,
+            silent_program_drop: None,
         }
     }
 
@@ -64,6 +68,13 @@ impl MockFlash {
     /// Test helper: fail reads from one logical flash region.
     pub fn set_read_fault(&mut self, region: Option<Region>) {
         self.read_fault = region;
+    }
+
+    /// Test helper: make programs to one region return `Ok` without changing
+    /// it. Write-protected NOR sectors behave this way, and the ROM flash
+    /// routines report no status, so only a read-back can notice.
+    pub fn set_silent_program_drop(&mut self, region: Option<Region>) {
+        self.silent_program_drop = region;
     }
 
     pub fn with_unique_id(id: [u8; 8]) -> Self {
@@ -202,6 +213,9 @@ impl FlashStore for MockFlash {
     }
 
     fn program(&mut self, region: Region, offset: usize, page: &[u8]) -> Result<(), HalError> {
+        if self.silent_program_drop == Some(region) {
+            return Ok(());
+        }
         let sector = self.region_mut(region);
         if offset + page.len() > SECTOR_LEN {
             return Err(HalError::OutOfRange);

@@ -25,6 +25,7 @@ use crate::proto::*;
 use crate::rng::Drbg;
 use crate::state::DeviceState;
 use crate::storage::{self, Argon2Params, DeviceConfig, KeyBlob, Mode, WrapType};
+use crate::timefloor::{self, TimeFloor};
 use crate::validate::validate;
 use crate::wrap::{dev_kek, pin_kek, unwrap_seed, wrap_seed};
 use crate::FW_VERSION;
@@ -92,8 +93,8 @@ pub struct Hsm<E: EntropySource, M: Monotonic, F: FlashStore> {
     /// boot set it relative to their actual time; boot reconstructs it from
     /// the persisted counter so a reset cannot skip a pending delay.
     pin_backoff_until_ms: u64,
-    /// Cross-reboot lower trust anchor for wall-clock validation.
-    trusted_time_floor: Option<i64>,
+    /// Cross-reboot lower bound on wall-clock time; see [`crate::timefloor`].
+    time_floor: Option<TimeFloor>,
     /// Set when the persistent trusted-time state could not be read or decoded.
     /// `setTime` fails closed until a clean boot or successful factory reset.
     trusted_time_floor_unavailable: bool,
@@ -132,7 +133,7 @@ impl<E: EntropySource, M: Monotonic, F: FlashStore> Hsm<E, M, F> {
             wrap_kek: None,
             wrap_salt: None,
             pin_backoff_until_ms: 0,
-            trusted_time_floor: None,
+            time_floor: None,
             trusted_time_floor_unavailable: false,
             physical_recovery_authorized: false,
             heap_free: 0,
@@ -207,23 +208,13 @@ impl<E: EntropySource, M: Monotonic, F: FlashStore> Hsm<E, M, F> {
             .ok()
             .flatten()
             .and_then(|b| KeyBlob::from_bytes(&b));
-        match storage::TIME_FLOOR.read_latest_fail_closed(&mut self.flash) {
-            Ok(Some(bytes)) => match <[u8; 8]>::try_from(bytes.as_slice()) {
-                Ok(encoded) => {
-                    self.trusted_time_floor = Some(i64::from_be_bytes(encoded));
-                    self.trusted_time_floor_unavailable = false;
-                }
-                Err(_) => {
-                    self.trusted_time_floor = None;
-                    self.trusted_time_floor_unavailable = true;
-                }
-            },
-            Ok(None) => {
-                self.trusted_time_floor = None;
+        match TimeFloor::load(&mut self.flash, &self.mono) {
+            Ok(floor) => {
+                self.time_floor = floor;
                 self.trusted_time_floor_unavailable = false;
             }
             Err(_) => {
-                self.trusted_time_floor = None;
+                self.time_floor = None;
                 self.trusted_time_floor_unavailable = true;
             }
         }
@@ -284,6 +275,7 @@ impl<E: EntropySource, M: Monotonic, F: FlashStore> Hsm<E, M, F> {
     /// Process one request line (no trailing newline) and return the response
     /// bytes (also no trailing newline — the transport frames it).
     pub fn process_line(&mut self, line: &[u8]) -> Vec<u8> {
+        self.save_time_floor_uptime();
         let resp = self.handle(line);
         serde_json::to_vec(&resp).unwrap_or_else(|_| br#"{"error":"internal error"}"#.to_vec())
     }
@@ -749,6 +741,19 @@ impl<E: EntropySource, M: Monotonic, F: FlashStore> Hsm<E, M, F> {
         }
     }
 
+    /// Save the uptime measured since the last request into the time floor's
+    /// tick log (a no-op until a whole tick is due).
+    fn save_time_floor_uptime(&mut self) {
+        if let Some(floor) = self.time_floor.as_mut() {
+            if floor.save_uptime(&mut self.flash, &self.mono).is_err() {
+                // A tick that did not reach flash is retried on the next
+                // request. Until then the persisted floor only lags real time,
+                // the safe direction (see `crate::timefloor`), so the request
+                // itself goes ahead.
+            }
+        }
+    }
+
     fn hsm_set_time(&mut self, req: SetTimeReq) -> HsmResponse {
         if self.trusted_time_floor_unavailable {
             return HsmResponse::err(
@@ -758,7 +763,7 @@ impl<E: EntropySource, M: Monotonic, F: FlashStore> Hsm<E, M, F> {
         }
         let first_set = !self.clock.is_set();
         if first_set && !self.physical_recovery_authorized {
-            if let Some(floor) = self.trusted_time_floor {
+            if let Some(floor) = self.time_floor.map(|tf| tf.now(&self.mono)) {
                 let too_far = match req.unix_seconds.checked_sub(floor) {
                     Some(delta) => delta.unsigned_abs() > crate::clock::MAX_DRIFT_SECS as u64,
                     None => true,
@@ -776,31 +781,31 @@ impl<E: EntropySource, M: Monotonic, F: FlashStore> Hsm<E, M, F> {
         let mut next_clock = self.clock;
         match next_clock.set(&self.mono, req.unix_seconds) {
             Ok(previous_set) => {
-                let old_floor = self.trusted_time_floor;
-                let mut next_floor = old_floor;
-                if first_set && (old_floor.is_none() || self.physical_recovery_authorized) {
-                    next_floor = Some(req.unix_seconds);
-                } else if let (Some(floor), Some(trusted_now)) =
-                    (old_floor, next_clock.trusted_now(&self.mono))
-                {
-                    // Persist only monotonic progress, never caller-controlled
-                    // resync values, and limit flash wear to hourly updates.
-                    if trusted_now.saturating_sub(floor) >= 3600 {
-                        next_floor = Some(trusted_now);
+                // Only the first set of a boot can move the floor. Later
+                // resyncs never do: the floor advances with measured uptime.
+                let new_floor = match self.time_floor {
+                    _ if !first_set => None,
+                    // First time ever set, or a deliberate re-anchor under
+                    // physical recovery: trust the host's time.
+                    None => Some((req.unix_seconds, timefloor::MAX_ALLOWANCE_SECS)),
+                    Some(_) if self.physical_recovery_authorized => {
+                        Some((req.unix_seconds, timefloor::MAX_ALLOWANCE_SECS))
+                    }
+                    // Otherwise only as far as the drift allowance covers.
+                    Some(tf) => tf.absorb(&self.mono, req.unix_seconds),
+                };
+                if let Some((floor, allowance)) = new_floor {
+                    match TimeFloor::store(&mut self.flash, &self.mono, floor, allowance) {
+                        Ok(tf) => self.time_floor = Some(tf),
+                        Err(_) => {
+                            return HsmResponse::err(
+                                ERR_FLASH,
+                                "failed to persist trusted time floor",
+                            )
+                        }
                     }
                 }
-                if next_floor != old_floor
-                    && storage::TIME_FLOOR
-                        .write(
-                            &mut self.flash,
-                            &next_floor.expect("changed floor is present").to_be_bytes(),
-                        )
-                        .is_err()
-                {
-                    return HsmResponse::err(ERR_FLASH, "failed to persist trusted time floor");
-                }
                 self.clock = next_clock;
-                self.trusted_time_floor = next_floor;
                 HsmResponse::with(|r| {
                     r.set_time = Some(SetTimeResp {
                         ok: true,
@@ -1035,7 +1040,7 @@ impl<E: EntropySource, M: Monotonic, F: FlashStore> Hsm<E, M, F> {
         if key_gone && cfg_ok && time_ok && pin_ok && cfg_gone && time_gone {
             self.ca_pubkey = None;
             self.config = None;
-            self.trusted_time_floor = None;
+            self.time_floor = None;
             self.trusted_time_floor_unavailable = false;
             self.pin_backoff_until_ms = 0;
             self.state = DeviceState::Uninitialized;
@@ -1286,6 +1291,7 @@ fn hexval(c: u8) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hal::Region;
     use crate::sshwire::{b64_decode, b64_encode, put_string, Reader};
     use crate::testhal::{MockClock, MockEntropy, MockFlash};
     use alloc::vec;
@@ -1403,6 +1409,35 @@ mod tests {
             user_ed25519_line(),
             validity
         )
+    }
+
+    /// A subject key whose length prefix is near `u32::MAX` must come back as
+    /// a parse error through the same entry point a USB host reaches. On a
+    /// 32-bit target (like the device) the reader used to overflow here and
+    /// panic; CI runs this suite on i686 to keep that covered.
+    #[test]
+    fn sign_rejects_huge_key_length_prefix() {
+        let mut h = boot();
+        call(&mut h, r#"{"hsm":{"init":{"mode":"dev"}}}"#);
+        call(&mut h, r#"{"hsm":{"generateKey":{}}}"#);
+        call(&mut h, r#"{"hsm":{"setTime":{"unixSeconds":1700000000}}}"#);
+        for len in [u32::MAX, 0x8000_0000] {
+            let mut blob = Vec::new();
+            put_string(&mut blob, b"ssh-ed25519");
+            blob.extend_from_slice(&len.to_be_bytes());
+            blob.extend_from_slice(&[0x11u8; 32]);
+            let req = format!(
+                r#"{{"signSshKey":{{"ssh_key":"ssh-ed25519 {}","key_id":"kid","principals":["alice"],"validity":"1h"}}}}"#,
+                b64_encode(&blob)
+            );
+            let resp = call(&mut h, &req);
+            assert_eq!(
+                resp["error"], "failed to parse public key: invalid authorized key",
+                "len {len:#x}: {resp}"
+            );
+        }
+        // The device still answers afterwards.
+        assert!(call(&mut h, &sign_request("1h"))["signSshKey"].is_object());
     }
 
     #[test]
@@ -1564,6 +1599,33 @@ mod tests {
             e["error"],
             "CA signer is not initialized; call LoadKeySigner first"
         );
+    }
+
+    /// If the attempt counter does not advance (a write-protected or failing
+    /// sector accepts the program and changes nothing), unlock must stop
+    /// before the KEK is derived. Otherwise every guess, right or wrong, would
+    /// be free.
+    #[test]
+    fn unlock_refuses_when_attempt_tick_does_not_stick() {
+        let mut h = boot();
+        call(
+            &mut h,
+            r#"{"hsm":{"init":{"mode":"prod","pin":"hunter2","maxRetries":3}}}"#,
+        );
+        h.flash.set_silent_program_drop(Some(Region::PinCounter));
+        for pin in ["wrongpin", "hunter2"] {
+            let r = call(
+                &mut h,
+                &format!(r#"{{"hsm":{{"unlock":{{"pin":"{pin}"}}}}}}"#),
+            );
+            assert_eq!(r["hsm"]["error"]["code"], "ERR_FLASH", "{pin}: {r}");
+            assert_eq!(h.state(), DeviceState::ProdLocked);
+            assert_eq!(pin::count(&mut h.flash).unwrap(), 0);
+        }
+
+        h.flash.set_silent_program_drop(None);
+        let u = call(&mut h, r#"{"hsm":{"unlock":{"pin":"hunter2"}}}"#);
+        assert_eq!(u["hsm"]["unlock"]["ok"], true, "{u}");
     }
 
     #[test]
@@ -1894,6 +1956,106 @@ mod tests {
             ),
         );
         assert_eq!(recovered["hsm"]["setTime"]["ok"], true);
+    }
+
+    fn set_time_line(unix: i64) -> String {
+        format!(r#"{{"hsm":{{"setTime":{{"unixSeconds":{unix}}}}}}}"#)
+    }
+
+    /// The floor used to be saved only hourly, so after 50 minutes of uptime
+    /// a replug with a minute of downtime came back more than 15 minutes
+    /// "ahead" of it and the honest host was refused until physical recovery.
+    #[test]
+    fn honest_replug_after_long_uptime_is_accepted() {
+        let t0 = 1_700_000_000i64;
+        let mut flash = MockFlash::new();
+        {
+            let mut h = Hsm::boot(MockEntropy::new(1), MockClock::new(), &mut flash);
+            assert_eq!(
+                call(&mut h, &set_time_line(t0))["hsm"]["setTime"]["ok"],
+                true
+            );
+            // The bridge resyncs every 5 minutes.
+            for i in 1..=10 {
+                advance(&mut h, 300);
+                let r = call(&mut h, &set_time_line(t0 + 300 * i));
+                assert_eq!(r["hsm"]["setTime"]["ok"], true, "{r}");
+            }
+        }
+        // Unplugged for a minute, then the bridge sets the real time.
+        let mut h = Hsm::boot(MockEntropy::new(2), MockClock::new(), &mut flash);
+        let r = call(&mut h, &set_time_line(t0 + 3000 + 60));
+        assert_eq!(r["hsm"]["setTime"]["ok"], true, "{r}");
+    }
+
+    /// A host that claims the furthest-ahead time the device accepts on every
+    /// boot used to gain 15 minutes per reboot, because the floor saved later
+    /// in that boot was derived from the host's time. Now only the drift
+    /// allowance can move the floor past measured uptime.
+    #[test]
+    fn reboot_cycles_cannot_ratchet_the_floor() {
+        let t0 = 1_700_000_000i64;
+        let mut real = t0;
+        let mut flash = MockFlash::new();
+        {
+            let mut h = Hsm::boot(MockEntropy::new(1), MockClock::new(), &mut flash);
+            assert_eq!(
+                call(&mut h, &set_time_line(t0))["hsm"]["setTime"]["ok"],
+                true
+            );
+        }
+        for cycle in 0..24u64 {
+            let mut h = Hsm::boot(MockEntropy::new(cycle), MockClock::new(), &mut flash);
+            let floor = h.time_floor.unwrap().now(&h.mono);
+            let claimed = floor + crate::clock::MAX_DRIFT_SECS;
+            let r = call(&mut h, &set_time_line(claimed));
+            assert_eq!(r["hsm"]["setTime"]["ok"], true, "cycle {cycle}: {r}");
+            // An hour of uptime with the usual 5-minute traffic.
+            for _ in 0..12 {
+                advance(&mut h, 300);
+                real += 300;
+                call(&mut h, r#"{"ping":{}}"#);
+            }
+        }
+        let h = Hsm::boot(MockEntropy::new(99), MockClock::new(), &mut flash);
+        let ahead = h.time_floor.unwrap().now(&h.mono) - real;
+        // The full allowance granted at the anchor plus one day's refill.
+        let bound = 2 * timefloor::MAX_ALLOWANCE_SECS as i64;
+        assert!(ahead <= bound, "floor ran {ahead}s ahead of real time");
+        assert!(ahead > 0, "the hostile host should have used its allowance");
+    }
+
+    /// A long power-off is more than the allowance can absorb: the first set
+    /// is refused and physical recovery re-anchors.
+    #[test]
+    fn long_downtime_needs_physical_recovery() {
+        let t0 = 1_700_000_000i64;
+        let mut flash = MockFlash::new();
+        {
+            let mut h = Hsm::boot(MockEntropy::new(1), MockClock::new(), &mut flash);
+            assert_eq!(
+                call(&mut h, &set_time_line(t0))["hsm"]["setTime"]["ok"],
+                true
+            );
+        }
+        let later = t0 + 2 * 3600;
+        let mut h = Hsm::boot(MockEntropy::new(2), MockClock::new(), &mut flash);
+        let r = call(&mut h, &set_time_line(later));
+        assert_eq!(r["hsm"]["error"]["code"], "ERR_BAD_REQUEST", "{r}");
+        drop(h);
+        let mut h = Hsm::boot(MockEntropy::new(3), MockClock::new(), &mut flash);
+        h.set_physical_recovery_authorized(true);
+        assert_eq!(
+            call(&mut h, &set_time_line(later))["hsm"]["setTime"]["ok"],
+            true
+        );
+        drop(h);
+        // The re-anchor is persisted: the next boot accepts the new time.
+        let mut h = Hsm::boot(MockEntropy::new(4), MockClock::new(), &mut flash);
+        assert_eq!(
+            call(&mut h, &set_time_line(later + 30))["hsm"]["setTime"]["ok"],
+            true
+        );
     }
 
     #[test]

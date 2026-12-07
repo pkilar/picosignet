@@ -54,24 +54,26 @@ impl<'a> Reader<'a> {
         Reader { buf, pos: 0 }
     }
 
+    /// Consume exactly `n` bytes.
+    ///
+    /// `n` is compared against the bytes left instead of computing
+    /// `pos + n`: callers pass attacker-chosen length prefixes, and on the
+    /// 32-bit device `pos + 0xFFFF_FFFF` overflows `usize`. The release
+    /// profile keeps overflow checks on, so that addition would panic and
+    /// halt the device on a single signing request.
+    fn take(&mut self, n: usize) -> Result<&'a [u8], KeyError> {
+        let rest = self.buf.get(self.pos..).ok_or(KeyError::Parse)?;
+        let taken = rest.get(..n).ok_or(KeyError::Parse)?;
+        // `n <= rest.len() == buf.len() - pos`, so this cannot overflow.
+        self.pos += n;
+        Ok(taken)
+    }
+
     /// Read an SSH `string` (length-prefixed byte slice).
     pub fn read_string(&mut self) -> Result<&'a [u8], KeyError> {
-        if self.buf.len() < self.pos + 4 {
-            return Err(KeyError::Parse);
-        }
-        let len = u32::from_be_bytes([
-            self.buf[self.pos],
-            self.buf[self.pos + 1],
-            self.buf[self.pos + 2],
-            self.buf[self.pos + 3],
-        ]) as usize;
-        self.pos += 4;
-        if self.buf.len() < self.pos + len {
-            return Err(KeyError::Parse);
-        }
-        let s = &self.buf[self.pos..self.pos + len];
-        self.pos += len;
-        Ok(s)
+        let prefix: [u8; 4] = self.take(4)?.try_into().map_err(|_| KeyError::Parse)?;
+        let len = usize::try_from(u32::from_be_bytes(prefix)).map_err(|_| KeyError::Parse)?;
+        self.take(len)
     }
 
     /// True once all bytes have been consumed.
@@ -86,11 +88,7 @@ impl<'a> Reader<'a> {
 
     /// Advance past `n` fixed-size bytes (uint32/uint64 fields).
     pub fn skip(&mut self, n: usize) -> Result<(), KeyError> {
-        if self.buf.len() < self.pos + n {
-            return Err(KeyError::Parse);
-        }
-        self.pos += n;
-        Ok(())
+        self.take(n).map(|_| ())
     }
 }
 
@@ -551,6 +549,38 @@ mod tests {
         blob.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
         let line = format!("ssh-ed25519 {}", b64_encode(&blob));
         assert_eq!(parse_authorized_key(&line), Err(KeyError::Trailing));
+    }
+
+    #[test]
+    fn huge_length_prefix_is_a_parse_error() {
+        // Length prefixes near u32::MAX must be rejected, not added to the
+        // read position: on the 32-bit device that addition overflows and,
+        // with overflow checks on, halts the firmware.
+        for len in [u32::MAX, 0x8000_0000, 0xFFFF_FFFC] {
+            let mut first = Vec::new();
+            first.extend_from_slice(&len.to_be_bytes());
+            first.extend_from_slice(b"ssh-ed25519");
+            assert_eq!(Reader::new(&first).read_string(), Err(KeyError::Parse));
+
+            let mut second = Vec::new();
+            put_string(&mut second, b"ssh-ed25519");
+            second.extend_from_slice(&len.to_be_bytes());
+            second.extend_from_slice(&[0u8; 32]);
+            let mut r = Reader::new(&second);
+            assert_eq!(r.read_string(), Ok(&b"ssh-ed25519"[..]));
+            assert_eq!(r.read_string(), Err(KeyError::Parse));
+            let line = format!("ssh-ed25519 {}", b64_encode(&second));
+            assert_eq!(parse_authorized_key(&line), Err(KeyError::Parse));
+        }
+    }
+
+    #[test]
+    fn skip_past_end_is_a_parse_error() {
+        let mut r = Reader::new(&[1, 2, 3]);
+        assert_eq!(r.skip(usize::MAX), Err(KeyError::Parse));
+        assert_eq!(r.skip(4), Err(KeyError::Parse));
+        assert_eq!(r.skip(3), Ok(()));
+        assert!(r.is_empty());
     }
 
     #[test]

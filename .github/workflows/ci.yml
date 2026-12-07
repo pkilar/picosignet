@@ -27,6 +27,26 @@ jobs:
       - run: cargo test
       - run: bash tests/golden/verify_golden.sh
 
+  # The device is 32-bit (usize = u32), so arithmetic on wire lengths can
+  # overflow there and not on the 64-bit host. Run the core tests with a 32-bit
+  # usize too. musl + the toolchain's bundled rust-lld links a static binary
+  # without installing a cross toolchain.
+  rust-core-32bit:
+    name: hsm-core tests on 32-bit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: i686-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo test -p hsm-core (i686)
+        run: |
+          host="$(rustc -vV | sed -n 's/^host: //p')"
+          export CARGO_TARGET_I686_UNKNOWN_LINUX_MUSL_LINKER="$(rustc --print sysroot)/lib/rustlib/${host}/bin/rust-lld"
+          export CARGO_TARGET_I686_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C linker-flavor=ld.lld"
+          cargo test -p hsm-core --target i686-unknown-linux-musl
+
   rust-firmware:
     name: firmware cross-build
     runs-on: ubuntu-latest

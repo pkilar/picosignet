@@ -29,6 +29,7 @@ pub mod rng;
 pub mod selftest;
 pub mod sshwire;
 pub mod storage;
+pub mod timefloor;
 pub mod wrap;
 
 pub mod dispatch;

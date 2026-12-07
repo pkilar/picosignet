@@ -16,9 +16,9 @@
 //! compromise" mitigation the clock exists to support. [`Clock::set`] bounds
 //! this: every later resync is checked against an immutable monotonic trust
 //! anchor established by the first accepted value in this boot, so repeated
-//! individually-small resyncs cannot ratchet time arbitrarily. The dispatcher
-//! persists a floor across reboot and requires physical recovery for a large
-//! re-anchor.
+//! individually-small resyncs cannot ratchet time arbitrarily. Across reboots
+//! the dispatcher checks the first set against a persisted floor
+//! ([`crate::timefloor`]) and requires physical recovery for a large re-anchor.
 
 use crate::hal::Monotonic;
 

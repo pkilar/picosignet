@@ -64,8 +64,11 @@ so only firmware signed with the project boot key ever runs (see
   button, but whoever can reach it and prove PIN knowledge or boot with the
   physical recovery strap held low.
 - **Power-glitch retry-counter bypass.** A tick that is interrupted mid-program
-  still counts, and the tick is confirmed before the KEK is derived. Glitching
-  costs an attempt rather than granting a free one.
+  still counts, and the tick is read back from flash before the KEK is derived:
+  if the count did not advance (a glitched program, or flash block-protect bits
+  set by someone with access to the chip), the attempt is refused with
+  `ERR_FLASH` before any PIN check. Glitching costs an attempt rather than
+  granting a free one.
 - **Voltage fault injection (raised bar).** The glitch detectors are armed and
   config-locked at every boot (sensitivity 2/3); a trigger hard-resets the
   switched-core power domain with no software in the loop. `status` reports
@@ -101,10 +104,12 @@ so only firmware signed with the project boot key ever runs (see
   Mitigate with short validity, host-side rate limiting and audit, and locking
   the device when idle (`picosignet lock`). `setTime` cannot be abused to
   widen this window: it is bounded by an immutable monotonic boot anchor and a
-  persistent cross-reboot floor, so a compromised host cannot ratchet it
-  forward to pre-mint certificates dated outside their true issuance window —
-  but it can still request certificates at the *actual* current time for as
-  long as it holds an unlocked session.
+  persistent cross-reboot floor that advances with measured uptime. Rebooting
+  does not help either: a host that lies about the time can move the floor
+  ahead of real time by at most the drift allowance (900 s, plus 900 s per day
+  of uptime), so it cannot pre-mint certificates dated far outside their true
+  issuance window. It can still request certificates at the *actual* current
+  time for as long as it holds an unlocked session.
 - **RAM scraping by code already running on the device.** The OTP secret and
   (while unlocked) the CA seed live in SRAM. With secure boot burned, "code
   already running" means our signed firmware — but a signing-key compromise or
@@ -119,9 +124,11 @@ so only firmware signed with the project boot key ever runs (see
 - **Supply-chain / board-level implants.** Out of scope.
 - **Wall-clock knowledge after power loss.** The device has neither a
   battery-backed RTC nor authenticated external time. The persistent floor
-  prevents reboot-based arbitrary reset and GPIO15 deliberately authorizes a
-  large re-anchor after legitimate long downtime, but it cannot establish
-  perfect wall-clock truth after power loss.
+  prevents reboot-based arbitrary reset, but it cannot tell downtime from a
+  host pushing time forward, so it absorbs at most the drift allowance per
+  reboot. Downtime beyond what the allowance covers (more than about 15 minutes
+  in a day) makes the first `setTime` fail until GPIO15 physical recovery
+  re-anchors.
 
 ## Deliberately out of scope (and why)
 
