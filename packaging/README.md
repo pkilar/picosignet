@@ -105,6 +105,13 @@ Defaults and behaviour:
   survive upgrades), e.g. `--listen unix:/run/picosignet/bridge.sock`, then
   `systemctl restart picosignet-bridge.service`. `vsock` loopback on a bare host
   needs the `vsock_loopback` kernel module.
+- **Production (PIN) devices:** the device relocks when the serial port is
+  closed, so `picosignet unlock` over the serial port does not survive the CLI
+  exiting. Add a local management listener, e.g.
+  `PICOSIGNET_BRIDGE_ARGS=--listen vsock:5000,unix:/run/picosignet/mgmt.sock+mgmt`,
+  restart the unit, then run `sudo picosignet unlock --bridge
+  unix:/run/picosignet/mgmt.sock`. `RuntimeDirectory=picosignet` is `0750` and
+  owned by the unit's dynamic user, so only root can reach that socket.
 - **Device binding:** the unit is `BindsTo=dev-picosignet.device`, so it starts
   only when the PicoSignet is plugged in and stops when it is removed. This
   relies on the `TAG+="systemd"` in `60-picosignet.rules`.

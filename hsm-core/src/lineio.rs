@@ -11,6 +11,10 @@ use alloc::vec::Vec;
 /// Maximum accepted request line length.
 pub const MAX_LINE: usize = 16 * 1024;
 
+/// The response to an [`Event::TooLong`] line, without the trailing newline.
+/// Shared by the firmware and the simulator so both answer identically.
+pub const TOO_LONG_RESPONSE: &[u8] = br#"{"error":"request too large (max 16384 bytes)"}"#;
+
 /// A completed event from the assembler.
 pub enum Event {
     /// A full request line (newline stripped).
@@ -70,6 +74,12 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn too_long_response_names_the_limit() {
+        let text = core::str::from_utf8(TOO_LONG_RESPONSE).unwrap();
+        assert!(text.contains(&alloc::format!("(max {MAX_LINE} bytes)")));
     }
 
     #[test]

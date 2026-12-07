@@ -1,0 +1,10 @@
+# pacman install hooks for the picosignet bridge unit. The unit ships disabled;
+# on upgrade a bridge that is already running still has the old binary mapped,
+# so restart it (try-restart never starts a stopped or disabled unit).
+
+post_upgrade() {
+	if [ -d /run/systemd/system ]; then
+		systemctl --system daemon-reload >/dev/null 2>&1 || true
+		systemctl --system try-restart picosignet-bridge.service >/dev/null 2>&1 || true
+	fi
+}

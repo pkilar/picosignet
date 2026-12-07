@@ -10,7 +10,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use ed25519_dalek::{Signer, SigningKey};
-use rand_core::{CryptoRng, RngCore};
+use rand_core::{CryptoRng, Rng};
 use zeroize::Zeroizing;
 
 use crate::sshwire::{b64_encode, put_string};
@@ -33,7 +33,7 @@ impl CaKey {
     /// Generate a fresh CA key from the DRBG, returning the seed (so the caller
     /// can wrap and persist it) alongside the live key. The returned seed is
     /// held in a `Zeroizing` buffer.
-    pub fn generate<R: RngCore + CryptoRng>(rng: &mut R) -> (Zeroizing<[u8; 32]>, Self) {
+    pub fn generate<R: Rng + CryptoRng>(rng: &mut R) -> (Zeroizing<[u8; 32]>, Self) {
         let mut seed = Zeroizing::new([0u8; 32]);
         rng.fill_bytes(seed.as_mut_slice());
         let key = CaKey::from_seed(&seed);

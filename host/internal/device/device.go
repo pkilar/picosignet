@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"go.bug.st/serial"
-	"go.bug.st/serial/enumerator"
 )
 
 // USB identifiers the firmware advertises. 0x1209 is the pid.codes community
@@ -51,36 +50,6 @@ type Serial struct {
 	// late response, so the link must be reopened before the next request to
 	// avoid delivering a stale response to the wrong caller.
 	poisoned bool
-}
-
-// Discover finds the device's serial path: first via the stable
-// /dev/serial/by-id symlink, then by USB VID:PID enumeration.
-func Discover() (string, error) {
-	if matches, _ := filepath.Glob("/dev/serial/by-id/*PicoSignet*"); len(matches) > 0 {
-		return matches[0], nil
-	}
-	ports, err := enumerator.GetDetailedPortsList()
-	if err != nil {
-		return "", fmt.Errorf("enumerating serial ports: %w", err)
-	}
-	for _, p := range ports {
-		if !p.IsUSB {
-			continue
-		}
-		if strings.EqualFold(p.VID, usbVID) && strings.EqualFold(p.PID, usbPID) {
-			return p.Name, nil
-		}
-	}
-	// No serial port matched. If the device is nonetheless sitting on the USB
-	// bus, the problem isn't a missing device but a missing tty: the CDC-ACM
-	// driver never bound, so distinguish that case with an actionable message.
-	if usbDeviceAttached() {
-		return "", fmt.Errorf("PicoSignet is attached to USB (%s:%s) but exposes no serial port — "+
-			"the CDC-ACM kernel driver (cdc_acm) is not bound. This usually means the kernel was "+
-			"upgraded without rebooting, or cdc_acm is not loaded. Reboot (or run 'sudo modprobe "+
-			"cdc_acm'), then retry; or pass --port explicitly", usbVID, usbPID)
-	}
-	return "", errors.New("no PicoSignet device found (set the path explicitly with --port)")
 }
 
 // sysfsUSBRoot is the Linux sysfs directory with one entry per USB device.
@@ -126,8 +95,14 @@ func sysfsHasDevice(root, vid, pid string) bool {
 
 // Open opens the device at path. An empty path triggers Discover.
 func Open(path string, timeout time.Duration) (*Serial, error) {
+	return OpenSerial(path, "", timeout)
+}
+
+// OpenSerial is Open with an optional USB serial string used to pick among
+// several attached devices when path is empty.
+func OpenSerial(path, usbSerial string, timeout time.Duration) (*Serial, error) {
 	if path == "" {
-		discovered, err := Discover()
+		discovered, err := DiscoverSerial(usbSerial)
 		if err != nil {
 			return nil, err
 		}

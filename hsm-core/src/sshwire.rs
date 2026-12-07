@@ -240,6 +240,10 @@ pub fn parse_authorized_key(input: &str) -> Result<ParsedKey, KeyError> {
 /// `x/crypto/ssh.ParsePublicKey` (what cerberus uses) explicitly rejects
 /// trailing junk. Checked once, uniformly, after the match, so every key kind
 /// gets the same guarantee.
+/// Largest RSA public exponent accepted: 24 bits, the limit in
+/// golang.org/x/crypto/ssh. 65537 is the usual value.
+const RSA_MAX_EXPONENT: u64 = 0xFF_FFFF;
+
 fn parse_key_kind(algo: &str, r: &mut Reader<'_>) -> Result<KeyKind, KeyError> {
     let kind = match algo {
         "ssh-ed25519" => {
@@ -255,6 +259,15 @@ fn parse_key_kind(algo: &str, r: &mut Reader<'_>) -> Result<KeyKind, KeyError> {
             if e < 3 || e % 2 == 0 {
                 return Err(KeyError::Rejected(
                     "RSA public exponent must be an odd integer >= 3".to_string(),
+                ));
+            }
+            // golang.org/x/crypto/ssh refuses exponents wider than 24 bits
+            // ("ssh: exponent too large"), so a certificate for such a key
+            // would be signed here and then fail to parse in the Go host and
+            // in Go-based SSH servers and clients.
+            if e > RSA_MAX_EXPONENT {
+                return Err(KeyError::Rejected(
+                    "RSA public exponent must fit in 24 bits".to_string(),
                 ));
             }
             let bits = positive_mpint_bit_len(r.read_string()?)
@@ -351,7 +364,7 @@ fn positive_mpint_bit_len(bytes: &[u8]) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use p256::elliptic_curve::sec1::ToEncodedPoint;
+    use p256::elliptic_curve::sec1::ToSec1Point;
 
     #[test]
     fn put_string_frames_length() {
@@ -395,13 +408,21 @@ mod tests {
             &[4][..],
             &[0x80][..],
             &[0, 3][..],
+            // 2^24 + 1: odd, but wider than x/crypto/ssh accepts.
+            &[1, 0, 0, 1][..],
+            &[0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff][..],
         ] {
-            assert!(matches!(
-                parse_authorized_key(&rsa_line(exponent)),
-                Err(KeyError::Rejected(_))
-            ));
+            assert!(
+                matches!(
+                    parse_authorized_key(&rsa_line(exponent)),
+                    Err(KeyError::Rejected(_))
+                ),
+                "{exponent:?}"
+            );
         }
         assert!(parse_authorized_key(&rsa_line(&[1, 0, 1])).is_ok());
+        // The largest accepted exponent, 2^24 - 1.
+        assert!(parse_authorized_key(&rsa_line(&[0, 0xff, 0xff, 0xff])).is_ok());
     }
 
     #[test]
@@ -432,19 +453,19 @@ mod tests {
         let p256_point = p256::SecretKey::from_slice(&p256_scalar)
             .unwrap()
             .public_key()
-            .to_encoded_point(true);
+            .to_sec1_point(true);
         let mut p384_scalar = [0u8; 48];
         p384_scalar[47] = 1;
         let p384_point = p384::SecretKey::from_slice(&p384_scalar)
             .unwrap()
             .public_key()
-            .to_encoded_point(true);
+            .to_sec1_point(true);
         let mut p521_scalar = [0u8; 66];
         p521_scalar[65] = 1;
         let p521_point = p521::SecretKey::from_slice(&p521_scalar)
             .unwrap()
             .public_key()
-            .to_encoded_point(true);
+            .to_sec1_point(true);
 
         for line in [
             ecdsa_line("ecdsa-sha2-nistp256", b"nistp256", p256_point.as_bytes()),
@@ -473,7 +494,7 @@ mod tests {
         let p256_point = p256::SecretKey::from_slice(&p256_scalar)
             .unwrap()
             .public_key()
-            .to_encoded_point(false)
+            .to_sec1_point(false)
             .as_bytes()
             .to_vec();
         assert_eq!(p256_point.as_slice(), &point);
@@ -482,7 +503,7 @@ mod tests {
         let p384_point = p384::SecretKey::from_slice(&p384_scalar)
             .unwrap()
             .public_key()
-            .to_encoded_point(false)
+            .to_sec1_point(false)
             .as_bytes()
             .to_vec();
         let mut p521_scalar = [0u8; 66];
@@ -490,7 +511,7 @@ mod tests {
         let p521_point = p521::SecretKey::from_slice(&p521_scalar)
             .unwrap()
             .public_key()
-            .to_encoded_point(false)
+            .to_sec1_point(false)
             .as_bytes()
             .to_vec();
 

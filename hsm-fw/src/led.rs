@@ -38,7 +38,8 @@ fn color_for(state: DeviceState) -> RGB8 {
         DeviceState::Uninitialized => BLUE,
         DeviceState::DevReady | DeviceState::ProdReady => GREEN,
         DeviceState::ProdLocked => AMBER,
-        DeviceState::LockedOut => RED,
+        // Both need physical attention: recovery or a factory reset.
+        DeviceState::LockedOut | DeviceState::StorageFault => RED,
     }
 }
 

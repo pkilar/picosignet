@@ -1,0 +1,33 @@
+# cargo-audit policy (run in CI with `cargo audit --deny warnings`).
+#
+# Everything below is a *warning* (unmaintained / unsound), not a vulnerability,
+# and every entry is reachable only through the pinned Embassy / cortex-m
+# firmware stack (hsm-fw: embassy-rp 0.3, embassy-usb 0.4, embassy-sync 0.6,
+# embassy-executor 0.7, cortex-m 0.7). None is in hsm-core's crypto path, and the
+# crypto crates themselves audit clean. The fix is to move the whole Embassy set
+# forward together (embassy-rp 0.10 / embassy-usb 0.7 / embassy-sync 0.9 and the
+# matching executor/time crates), which changes the firmware's hardware API and
+# needs on-device testing, so it is tracked separately instead of being folded
+# into a dependency bump. Delete each ignore when that upgrade lands.
+[advisories]
+ignore = [
+    # Unmaintained crates pulled in by the Embassy / cortex-m generation above.
+    "RUSTSEC-2023-0089", # atomic-polyfill (via heapless 0.8)
+    "RUSTSEC-2026-0110", # bare-metal (via cortex-m 0.7)
+    "RUSTSEC-2024-0436", # paste (via embassy-rp / PAC macros)
+    "RUSTSEC-2024-0370", # proc-macro-error (via embassy / pio macros)
+
+    # heapless 0.8.0 (via embassy-sync 0.6/0.7, embassy-usb 0.4,
+    # embassy-time-queue-utils 0.1). Unsoundness in container APIs the firmware
+    # does not call directly (Treiber stack, IndexMap, Deque, Spsc,
+    # SortedLinkedList); heapless >= 0.9 fixes them.
+    "RUSTSEC-2026-0574",
+    "RUSTSEC-2026-0575",
+    "RUSTSEC-2026-0576",
+    "RUSTSEC-2026-0577",
+    "RUSTSEC-2026-0578",
+    "RUSTSEC-2026-0579",
+    "RUSTSEC-2026-0580",
+    "RUSTSEC-2026-0581",
+    "RUSTSEC-2026-0582",
+]

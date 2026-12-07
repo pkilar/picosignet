@@ -20,7 +20,21 @@ use core::mem::MaybeUninit;
 
 use embassy_executor::Spawner;
 use embedded_alloc::LlffHeap as Heap;
-use panic_halt as _;
+
+/// Panic policy: relock, then reset — never halt with secrets in RAM and a
+/// stale LED. `lock_slots` is panic-safe here: it only writes the OTP SW_LOCK
+/// registers (no allocation, no async, no locks, constant page indices), so it
+/// cannot itself panic or deadlock. The reset clears RAM and the runtime locks,
+/// and `hsm-core` always boots `ProdLocked`, so a production device comes back
+/// locked. Trade-off: a deterministic panic during boot now reset-loops instead
+/// of halting; that is acceptable (the device is unusable either way, and a
+/// loop is visible to the host as repeated enumeration). The async LED is not
+/// touched.
+#[panic_handler]
+fn panic(_info: &core::panic::PanicInfo) -> ! {
+    otp_secret::lock_slots();
+    cortex_m::peripheral::SCB::sys_reset()
+}
 
 /// Global heap backing `alloc` in `hsm-core`. 384 KiB of the RP2350's 512 KiB
 /// main SRAM: the Argon2id working set (m_cost = 256 KiB) lives here, with

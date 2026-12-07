@@ -9,6 +9,7 @@ description = "Host simulator: runs hsm-core against an in-memory HAL over stdin
 
 [dependencies]
 hsm-core = { path = "../hsm-core", features = ["std"] }
+serde_json.workspace = true
 
 [[bin]]
 name = "hsm-sim"

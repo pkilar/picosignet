@@ -18,7 +18,7 @@
 //! so a blob cannot be presented under a different wrap type or paired with a
 //! different public key.
 
-use chacha20poly1305::aead::AeadInPlace;
+use chacha20poly1305::aead::AeadInOut;
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit};
 use hkdf::Hkdf;
 use sha2::Sha256;
@@ -98,7 +98,11 @@ pub fn wrap_seed(
     let cipher = ChaCha20Poly1305::new(kek.into());
     let mut buf = *seed;
     let tag = cipher
-        .encrypt_in_place_detached(nonce.into(), &aad(wrap_type, pubkey), &mut buf)
+        .encrypt_inout_detached(
+            nonce.into(),
+            &aad(wrap_type, pubkey),
+            buf.as_mut_slice().into(),
+        )
         .expect("chacha20poly1305 encryption is infallible for in-RAM buffers");
     KeyBlob {
         wrap_type,
@@ -116,10 +120,10 @@ pub fn unwrap_seed(kek: &[u8; 32], blob: &KeyBlob) -> Result<Zeroizing<[u8; 32]>
     let cipher = ChaCha20Poly1305::new(kek.into());
     let mut buf = Zeroizing::new(blob.ciphertext);
     cipher
-        .decrypt_in_place_detached(
+        .decrypt_inout_detached(
             (&blob.aead_nonce).into(),
             &aad(blob.wrap_type, &blob.pubkey),
-            buf.as_mut_slice(),
+            buf.as_mut_slice().into(),
             (&blob.tag).into(),
         )
         .map_err(|_| WrapError::Auth)?;

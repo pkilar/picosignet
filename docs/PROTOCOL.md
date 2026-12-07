@@ -8,7 +8,9 @@ spec.
 
 - One JSON object per line, terminated by `\n` (0x0A), UTF-8. A line that is
   not a JSON object (an array, for example) is answered with
-  `{"error":"json.Unmarshal failed: request must be a JSON object"}`.
+  `{"error":"json.Unmarshal failed: request must be a JSON object"}`. The
+  same holds one level down: each request variant (`signSshKey`, `hsm`, ...)
+  and each `hsm` command is a JSON object or `null` (absent), never an array.
 - Request = exactly one variant set (see below). The device rejects a line with
   more than one signer-path/`hsm` variant.
 - The device caps a request line at **16 KiB** (the enclave caps at 256 KiB —
@@ -119,12 +121,23 @@ authorize destruction or a reflash-enabling reboot. GPIO15 is internally
 pulled high and sampled exactly once during boot; holding it low while
 resetting latches recovery for that boot only. From `lockedOut`, only the
 physical gesture is accepted — a `pin` is never verified after exhaustion.
+The same holds for `storageFault`.
+
+**`storageFault`**: boot found a config, key or PIN-counter record that exists
+but could not be read or decoded, so the mode and retry budget are unknown.
+`init`, `generateKey`, `unlock`, `lock` and `changePin` fail with `ERR_FLASH`
+and nothing is signed. A reboot retries the read (a transient fault clears);
+`factoryReset` under physical recovery erases everything. Only two erased
+copies count as "no record"; before this state existed, an unreadable config
+looked like `uninitialized` and accepted `init`. `unlock` also refuses with
+`ERR_LOCKED_OUT`, without deriving a key, whenever the persisted attempt
+count has reached `maxRetries`.
 Legacy wire requests containing `force:true` have no authorization effect.
 
 `status` payload: `state` (`uninitialized`/`devReady`/`prodLocked`/`prodReady`/
-`lockedOut`), `mode`, `keyPresent`, `unlocked`, `clockSet`, `unixSeconds`,
+`lockedOut`/`storageFault`), `mode`, `keyPresent`, `unlocked`, `clockSet`, `unixSeconds`,
 `uptimeMs`, `retryRemaining` (prod), `fwVersion`, `serial` (chip id hex, from
-OTP), `heapFreeBytes`, plus the security posture: `otpSecret` (per-device
+OTP; also the USB serial number), `heapFreeBytes`, plus the security posture: `otpSecret` (per-device
 wrapping secret present and loaded), `glitchArmed` (voltage-glitch detectors
 armed), `secureBoot` (bootrom signed-boot enforcement burned), `glitchReset`
 (the last chip reset was a glitch-detector trigger). The simulator reports
@@ -149,9 +162,10 @@ armed), `secureBoot` (bootrom signed-boot enforcement burned), `glitchReset`
   resyncs never move it. GPIO15 held low during reset authorizes a larger
   legitimate re-anchor, for example after a long power-off.
 - **Entropy**: the RP2350 hardware TRNG is sampled raw (its built-in
-  post-processing bypassed), health-checked on-device (repetition-count +
-  adaptive-proportion per SP 800-90B), then SHA-512-conditioned into a ChaCha20
-  DRBG. `addEntropy` mixes host-supplied bytes in additively — never as a sole
+  post-processing bypassed), health-checked on-device (repetition-count and
+  adaptive-proportion tests modelled on SP 800-90B, with fixed cutoffs that
+  catch a stuck or grossly biased source; not an SP 800-90B assessment), then
+  1024 raw bytes per seed are SHA-512-conditioned into a ChaCha20 DRBG. `addEntropy` mixes host-supplied bytes in additively — never as a sole
   source.
 - **Modes are not switched in place**: dev↔prod requires `factoryReset` (which
   destroys the key) then `init`. This is the one-way production property.

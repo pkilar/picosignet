@@ -80,8 +80,11 @@ so only firmware signed with the project boot key ever runs (see
   binding) are rejected outright.
 - **Entropy failure at key generation.** Raw TRNG output (hardware
   post-processing bypassed on purpose) is health-checked (repetition-count +
-  adaptive-proportion) before seeding/keygen; a stuck or biased source yields
-  `ERR_ENTROPY` and refuses to generate a key. The OTP device secret itself is
+  adaptive-proportion) before seeding/keygen; a stuck or grossly biased source
+  yields `ERR_ENTROPY` and refuses to generate a key. The checks use fixed
+  cutoffs and the source has had no SP 800-90B entropy assessment, so they do
+  not prove full entropy from a source that looks alive; each seed instead
+  conditions 1024 raw bytes, four times the seed size at 1 bit per byte. The OTP device secret itself is
   drawn through the same checked, SHA-512-conditioned path.
 
 ## NOT protected against
@@ -115,7 +118,13 @@ so only firmware signed with the project boot key ever runs (see
   already running" means our signed firmware — but a signing-key compromise or
   a firmware bug is still game over. Keep the boot key offline.
 - **Possession of an unlocked/dev device.** Dev mode signs for whoever holds
-  it; that is its purpose. Production mode re-locks on USB reset/suspend.
+  it; that is its purpose. Production mode re-locks on USB reset/suspend and
+  when the host closes the serial port (DTR falling edge), so an unlock lasts
+  only while one process (normally the bridge) keeps the port open, and a
+  request half-sent by the previous opener is discarded. On a panic the
+  firmware re-applies the OTP page locks and resets the chip, so a
+  production device boots locked instead of halting with the seed in RAM; a
+  panic during boot therefore shows up as a reset loop.
 - **PIN-counter rollback by flash chip-off (bounded).** The retry counter
   lives in external flash; an attacker who desolders and rewrites it can reset
   the *online* attempt budget — but each attempt still costs a full Argon2id

@@ -27,19 +27,19 @@ repository = "https://github.com/pkilar/picosignet"
 [workspace.dependencies]
 serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
 serde_json = { version = "1", default-features = false, features = ["alloc"] }
-ed25519-dalek = { version = "2", default-features = false, features = ["alloc", "zeroize"] }
-sha2 = { version = "0.10", default-features = false }
-hkdf = { version = "0.12", default-features = false }
-chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
-argon2 = { version = "0.5", default-features = false, features = ["alloc"] }
-rand_core = { version = "0.6", default-features = false }
-rand_chacha = { version = "0.3", default-features = false }
+ed25519-dalek = { version = "3", default-features = false, features = ["alloc", "zeroize"] }
+sha2 = { version = "0.11", default-features = false }
+hkdf = { version = "0.13", default-features = false }
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc"] }
+argon2 = { version = "0.6", default-features = false, features = ["alloc"] }
+rand_core = { version = "0.10", default-features = false }
+rand_chacha = { version = "0.10", default-features = false }
 zeroize = { version = "1", default-features = false, features = ["derive"] }
-base64 = { version = "0.22", default-features = false, features = ["alloc"] }
+base64 = { version = "0.23", default-features = false, features = ["alloc"] }
 crc = "3"
-p256 = { version = "0.13", default-features = false, features = ["arithmetic"] }
-p384 = { version = "0.13", default-features = false, features = ["arithmetic"] }
-p521 = { version = "0.13", default-features = false, features = ["arithmetic"] }
+p256 = { version = "0.14", default-features = false, features = ["arithmetic"] }
+p384 = { version = "0.14", default-features = false, features = ["arithmetic"] }
+p521 = { version = "0.14", default-features = false, features = ["arithmetic"] }
 
 # Optimize even the dev firmware: embedded targets are flash-constrained and the
 # crypto wants release-grade codegen. Host crates keep the default dev profile.

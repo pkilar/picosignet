@@ -25,10 +25,16 @@ import (
 )
 
 const (
-	maxConns      = 32
-	maxRequest    = 256 * 1024
-	connDeadline  = 5 * time.Second
-	timeSyncEvery = 5 * time.Minute
+	// defaultMaxConns is the enclave's concurrent-connection limit.
+	defaultMaxConns = 32
+	maxRequest      = 256 * 1024
+	connDeadline    = 5 * time.Second
+	timeSyncEvery   = 5 * time.Minute
+
+	// Accept-error backoff bounds: a persistent failure such as EMFILE must
+	// not turn the accept loop into a busy spin.
+	acceptBackoffMin = 5 * time.Millisecond
+	acceptBackoffMax = time.Second
 )
 
 // Options configures the bridge.
@@ -48,6 +54,14 @@ type Options struct {
 	// meant only for ssh-cert-api's signing traffic) — prefer tagging just
 	// the listener that needs it with "+mgmt" in Listen instead.
 	AllowRemoteMgmt bool
+	// MaxConns bounds concurrent connections per listener; 0 selects the
+	// enclave default (32).
+	MaxConns int
+	// MaxConnsPerIP bounds concurrent connections from one source IP on tcp
+	// listeners, so a single client cannot hold every slot. Excess connections
+	// get an error line and are closed. 0 disables the cap. It does not apply
+	// to unix or vsock listeners.
+	MaxConnsPerIP int
 }
 
 type boundListener struct {
@@ -58,7 +72,15 @@ type boundListener struct {
 // Run starts the listeners and the time-sync loop, forwarding traffic to conn
 // until ctx is cancelled.
 func Run(ctx context.Context, conn device.Conn, opts Options) error {
-	b := &bridge{conn: conn, allowRemoteMgmt: opts.AllowRemoteMgmt}
+	b := &bridge{
+		conn:            conn,
+		allowRemoteMgmt: opts.AllowRemoteMgmt,
+		maxConns:        opts.MaxConns,
+		maxPerIP:        opts.MaxConnsPerIP,
+	}
+	if b.maxConns <= 0 {
+		b.maxConns = defaultMaxConns
+	}
 
 	var listeners []boundListener
 	for _, spec := range opts.Listen {
@@ -110,6 +132,8 @@ func Run(ctx context.Context, conn device.Conn, opts Options) error {
 type bridge struct {
 	conn            device.Conn
 	allowRemoteMgmt bool
+	maxConns        int
+	maxPerIP        int
 }
 
 // splitMgmtSuffix strips a trailing "+mgmt" from a listen spec, reporting
@@ -142,32 +166,114 @@ func listen(spec string) (net.Listener, error) {
 	}
 }
 
+// acceptLoop takes a connection slot *before* calling Accept, so when every
+// slot is busy further clients wait in the kernel's listen backlog instead of
+// being accepted and parked on an idle goroutine.
 func (b *bridge) acceptLoop(ctx context.Context, l boundListener) {
-	sem := make(chan struct{}, maxConns)
+	sem := make(chan struct{}, b.maxConns)
+	var perIP *ipLimiter
+	if b.maxPerIP > 0 && isTCP(l.Addr()) {
+		perIP = newIPLimiter(b.maxPerIP)
+	}
 	var wg sync.WaitGroup
+	defer wg.Wait()
+	backoff := time.Duration(0)
 	for {
-		conn, err := l.Accept()
-		if err != nil {
-			if ctx.Err() != nil {
-				break
-			}
-			log.Printf("bridge: accept error: %v", err)
-			continue
-		}
 		select {
 		case sem <- struct{}{}:
 		case <-ctx.Done():
-			_ = conn.Close()
+			return
+		}
+		conn, err := l.Accept()
+		if err != nil {
+			<-sem
+			if ctx.Err() != nil {
+				return
+			}
+			backoff = nextBackoff(backoff)
+			log.Printf("bridge: accept error (retrying in %v): %v", backoff, err)
+			select {
+			case <-time.After(backoff):
+			case <-ctx.Done():
+				return
+			}
 			continue
+		}
+		backoff = 0
+		var ip string
+		if perIP != nil {
+			ip = remoteIP(conn.RemoteAddr())
+			if !perIP.acquire(ip) {
+				_ = conn.SetWriteDeadline(time.Now().Add(time.Second))
+				_, _ = conn.Write(append(errorLine("too many connections from this address"), '\n'))
+				_ = conn.Close()
+				<-sem
+				continue
+			}
 		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			defer func() { <-sem }()
+			if perIP != nil {
+				defer perIP.release(ip)
+			}
 			b.handleConn(ctx, conn, l.allowMgmt)
 		}()
 	}
-	wg.Wait()
+}
+
+// nextBackoff doubles the delay from acceptBackoffMin up to acceptBackoffMax.
+func nextBackoff(cur time.Duration) time.Duration {
+	if cur < acceptBackoffMin {
+		return acceptBackoffMin
+	}
+	return min(cur*2, acceptBackoffMax)
+}
+
+func isTCP(a net.Addr) bool {
+	_, ok := a.(*net.TCPAddr)
+	return ok
+}
+
+func remoteIP(a net.Addr) string {
+	if t, ok := a.(*net.TCPAddr); ok {
+		return t.IP.String()
+	}
+	host, _, err := net.SplitHostPort(a.String())
+	if err != nil {
+		return a.String()
+	}
+	return host
+}
+
+// ipLimiter counts concurrent connections per source IP.
+type ipLimiter struct {
+	mu    sync.Mutex
+	max   int
+	count map[string]int
+}
+
+func newIPLimiter(max int) *ipLimiter {
+	return &ipLimiter{max: max, count: make(map[string]int)}
+}
+
+func (l *ipLimiter) acquire(ip string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.count[ip] >= l.max {
+		return false
+	}
+	l.count[ip]++
+	return true
+}
+
+func (l *ipLimiter) release(ip string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.count[ip]--; l.count[ip] <= 0 {
+		delete(l.count, ip)
+	}
 }
 
 func (b *bridge) handleConn(ctx context.Context, conn net.Conn, listenerAllowsMgmt bool) {
