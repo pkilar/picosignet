@@ -34,5 +34,3 @@ smart-leds = "0.4"
 # glitch detectors and the OTP per-page SW_LOCK registers. Same version/feature
 # embassy-rp itself uses, so there is exactly one PAC in the build.
 rp-pac = { version = "7", features = ["rp235x"] }
-
-panic-halt = "1"
