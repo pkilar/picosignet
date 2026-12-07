@@ -80,8 +80,11 @@ so only firmware signed with the project boot key ever runs (see
   binding) are rejected outright.
 - **Entropy failure at key generation.** Raw TRNG output (hardware
   post-processing bypassed on purpose) is health-checked (repetition-count +
-  adaptive-proportion) before seeding/keygen; a stuck or biased source yields
-  `ERR_ENTROPY` and refuses to generate a key. The OTP device secret itself is
+  adaptive-proportion) before seeding/keygen; a stuck or grossly biased source
+  yields `ERR_ENTROPY` and refuses to generate a key. The checks use fixed
+  cutoffs and the source has had no SP 800-90B entropy assessment, so they do
+  not prove full entropy from a source that looks alive; each seed instead
+  conditions 1024 raw bytes, four times the seed size at 1 bit per byte. The OTP device secret itself is
   drawn through the same checked, SHA-512-conditioned path.
 
 ## NOT protected against

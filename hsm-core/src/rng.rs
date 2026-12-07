@@ -6,10 +6,19 @@
 //! DRBG is reseeded before key generation and can mix in host-supplied entropy
 //! additively (never as a sole source).
 //!
-//! The health checks are a pragmatic subset of NIST SP 800-90B's startup tests
-//! — a repetition-count test (catches a stuck source) and an adaptive-
-//! proportion test (catches gross bias). They gate seeding and key generation;
-//! a failure surfaces as `ERR_ENTROPY`.
+//! The health checks are modelled on NIST SP 800-90B's continuous tests: a
+//! repetition-count test (catches a stuck source) and an adaptive-proportion
+//! test (catches gross bias). Their cutoffs are fixed, not derived from a
+//! measured min-entropy for this source, and the source has not had an
+//! SP 800-90B entropy assessment. They detect a dead, stuck or grossly biased
+//! TRNG; they cannot show that a working-looking source delivers full entropy.
+//! The margin against a weak but live source comes from volume instead: each
+//! (re)seed conditions [`SEED_SAMPLE`] raw bytes into a 256-bit seed, which
+//! still covers the seed at 1 bit of min-entropy per raw byte, four times
+//! over. A failing sample is redrawn at most [`MAX_HEALTH_RETRIES`] times, so
+//! a source that fails repeatedly is reported instead of being sampled until
+//! it passes. The checks gate seeding and key generation; a failure surfaces
+//! as `ERR_ENTROPY`.
 
 use rand_chacha::ChaCha20Rng;
 use rand_core::{CryptoRng, RngCore, SeedableRng};
@@ -18,19 +27,22 @@ use zeroize::Zeroize;
 
 use crate::hal::{EntropySource, HalError};
 
-/// Raw bytes sampled per (re)seed.
-const SEED_SAMPLE: usize = 256;
+/// Raw bytes sampled per (re)seed: four times the 256-bit seed even at 1 bit
+/// of min-entropy per byte.
+const SEED_SAMPLE: usize = 1024;
 /// Outputs between recommended reseeds (firmware polls [`Drbg::since_reseed`]).
 pub const RESEED_INTERVAL: u64 = 64;
 /// Repetition-count cutoff: this many identical consecutive bytes fails.
 const RCT_CUTOFF: usize = 24;
-/// Adaptive-proportion cutoff: any byte value exceeding this count fails.
-const APT_MAX: usize = SEED_SAMPLE / 4;
-/// How many fresh samples to draw before declaring the source unhealthy. A
-/// physical source (a free-running ring oscillator) can produce an occasional
-/// sample that trips the startup checks; retrying absorbs that while a
-/// genuinely dead/stuck source still fails every attempt.
-const MAX_HEALTH_RETRIES: u8 = 16;
+/// Adaptive-proportion window: SP 800-90B's 512 samples for non-binary data.
+const APT_WINDOW: usize = 512;
+/// Adaptive-proportion cutoff: any byte value seen more often than this in
+/// one window fails (a uniform source averages 2).
+const APT_MAX: usize = APT_WINDOW / 4;
+/// Samples drawn before declaring the source unhealthy. One redraw absorbs a
+/// rare false alarm; more would let a degraded source be resampled until a
+/// draw happens to pass.
+const MAX_HEALTH_RETRIES: u8 = 3;
 
 /// A health-checked, SHA-512-conditioned ChaCha20 DRBG.
 pub struct Drbg {
@@ -170,14 +182,16 @@ fn health_check(raw: &[u8]) -> Result<(), HalError> {
         return Err(HalError::Entropy);
     }
 
-    // Adaptive-proportion test: a value appearing far more than chance
-    // indicates gross bias.
-    let mut counts = [0usize; 256];
-    for &b in raw {
-        counts[b as usize] += 1;
-    }
-    if counts.iter().any(|&c| c > APT_MAX) {
-        return Err(HalError::Entropy);
+    // Adaptive-proportion test, per window: a value appearing far more often
+    // than chance indicates gross bias.
+    for window in raw.chunks(APT_WINDOW) {
+        let mut counts = [0usize; 256];
+        for &b in window {
+            counts[b as usize] += 1;
+        }
+        if counts.iter().any(|&c| c > APT_MAX) {
+            return Err(HalError::Entropy);
+        }
     }
     Ok(())
 }
@@ -234,6 +248,53 @@ mod tests {
     fn health_check_rejects_stuck_source() {
         let stuck = [0u8; SEED_SAMPLE];
         assert_eq!(health_check(&stuck), Err(HalError::Entropy));
+    }
+
+    #[test]
+    fn health_check_rejects_bias_in_one_window() {
+        // The first window is fine, the second is 40% one value.
+        let mut raw = [0u8; SEED_SAMPLE];
+        MockEntropy::new(5).fill_raw(&mut raw).unwrap();
+        for (i, b) in raw[APT_WINDOW..].iter_mut().enumerate() {
+            if i % 5 < 2 {
+                *b = 0xAA;
+            }
+        }
+        assert_eq!(health_check(&raw[..APT_WINDOW]), Ok(()));
+        assert_eq!(health_check(&raw), Err(HalError::Entropy));
+    }
+
+    /// Returns stuck samples for the first `bad` draws, then healthy ones.
+    struct FlakySource {
+        bad: u8,
+        inner: MockEntropy,
+    }
+
+    impl EntropySource for FlakySource {
+        fn fill_raw(&mut self, buf: &mut [u8]) -> Result<(), HalError> {
+            if self.bad > 0 {
+                self.bad -= 1;
+                buf.fill(0x55);
+                return Ok(());
+            }
+            self.inner.fill_raw(buf)
+        }
+    }
+
+    #[test]
+    fn unhealthy_draws_are_retried_a_bounded_number_of_times() {
+        let mut ok = FlakySource {
+            bad: MAX_HEALTH_RETRIES - 1,
+            inner: MockEntropy::new(3),
+        };
+        assert_eq!(Drbg::new().seed(&mut ok), Ok(()));
+        let mut failing = FlakySource {
+            bad: MAX_HEALTH_RETRIES,
+            inner: MockEntropy::new(3),
+        };
+        let mut d = Drbg::new();
+        assert_eq!(d.seed(&mut failing), Err(HalError::Entropy));
+        assert!(!d.is_seeded());
     }
 
     #[test]

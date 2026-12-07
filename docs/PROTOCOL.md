@@ -149,9 +149,10 @@ armed), `secureBoot` (bootrom signed-boot enforcement burned), `glitchReset`
   resyncs never move it. GPIO15 held low during reset authorizes a larger
   legitimate re-anchor, for example after a long power-off.
 - **Entropy**: the RP2350 hardware TRNG is sampled raw (its built-in
-  post-processing bypassed), health-checked on-device (repetition-count +
-  adaptive-proportion per SP 800-90B), then SHA-512-conditioned into a ChaCha20
-  DRBG. `addEntropy` mixes host-supplied bytes in additively — never as a sole
+  post-processing bypassed), health-checked on-device (repetition-count and
+  adaptive-proportion tests modelled on SP 800-90B, with fixed cutoffs that
+  catch a stuck or grossly biased source; not an SP 800-90B assessment), then
+  1024 raw bytes per seed are SHA-512-conditioned into a ChaCha20 DRBG. `addEntropy` mixes host-supplied bytes in additively — never as a sole
   source.
 - **Modes are not switched in place**: dev↔prod requires `factoryReset` (which
   destroys the key) then `init`. This is the one-way production property.
