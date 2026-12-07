@@ -27,7 +27,9 @@ refuses and lists each port with its serial.
 on-die OTP page and permanently locks the page against the bootloader and
 non-secure access. This is a one-time, per-chip event; `picosignet status` should
 show `otp secret: true` from then on. Reflashing the firmware does not touch
-it.
+it. If an OTP row cannot be read at boot, the secret is unavailable for that
+boot (`otp secret: false`, key operations fail) and nothing is voided or
+re-provisioned; reboot to retry.
 
 ## 1a. Dev mode (no PIN; for development hosts)
 
