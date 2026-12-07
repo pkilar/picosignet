@@ -88,3 +88,17 @@ jobs:
           cache-dependency-path: tests/differential/go.sum
       - working-directory: tests/differential
         run: go test ./...
+
+  # Fails on any RustSec vulnerability and on any unmaintained/unsound/yanked
+  # warning that is not listed (with a reason) in .cargo/audit.toml. Installed
+  # from source with --locked rather than via a third-party action so the job
+  # needs no extra token permissions and only the pinned crates.io release runs.
+  audit:
+    name: dependency audit (cargo-audit)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo install cargo-audit --locked
+      - run: cargo audit --deny warnings

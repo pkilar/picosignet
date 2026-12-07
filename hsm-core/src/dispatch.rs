@@ -12,7 +12,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use rand_core::RngCore;
+use rand_core::Rng;
 use zeroize::Zeroizing;
 
 use crate::cert::{build_certificate, CertParams};

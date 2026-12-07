@@ -25,7 +25,7 @@
 use embassy_rp::otp;
 use hsm_core::hal::{EntropySource, HalError};
 use hsm_core::rng::Drbg;
-use rand_core::RngCore;
+use rand_core::Rng;
 use rp_pac::otp::vals::{SwLockNsec, SwLockSec};
 use zeroize::Zeroizing;
 

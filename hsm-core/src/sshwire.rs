@@ -364,7 +364,7 @@ fn positive_mpint_bit_len(bytes: &[u8]) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use p256::elliptic_curve::sec1::ToEncodedPoint;
+    use p256::elliptic_curve::sec1::ToSec1Point;
 
     #[test]
     fn put_string_frames_length() {
@@ -453,19 +453,19 @@ mod tests {
         let p256_point = p256::SecretKey::from_slice(&p256_scalar)
             .unwrap()
             .public_key()
-            .to_encoded_point(true);
+            .to_sec1_point(true);
         let mut p384_scalar = [0u8; 48];
         p384_scalar[47] = 1;
         let p384_point = p384::SecretKey::from_slice(&p384_scalar)
             .unwrap()
             .public_key()
-            .to_encoded_point(true);
+            .to_sec1_point(true);
         let mut p521_scalar = [0u8; 66];
         p521_scalar[65] = 1;
         let p521_point = p521::SecretKey::from_slice(&p521_scalar)
             .unwrap()
             .public_key()
-            .to_encoded_point(true);
+            .to_sec1_point(true);
 
         for line in [
             ecdsa_line("ecdsa-sha2-nistp256", b"nistp256", p256_point.as_bytes()),
@@ -494,7 +494,7 @@ mod tests {
         let p256_point = p256::SecretKey::from_slice(&p256_scalar)
             .unwrap()
             .public_key()
-            .to_encoded_point(false)
+            .to_sec1_point(false)
             .as_bytes()
             .to_vec();
         assert_eq!(p256_point.as_slice(), &point);
@@ -503,7 +503,7 @@ mod tests {
         let p384_point = p384::SecretKey::from_slice(&p384_scalar)
             .unwrap()
             .public_key()
-            .to_encoded_point(false)
+            .to_sec1_point(false)
             .as_bytes()
             .to_vec();
         let mut p521_scalar = [0u8; 66];
@@ -511,7 +511,7 @@ mod tests {
         let p521_point = p521::SecretKey::from_slice(&p521_scalar)
             .unwrap()
             .public_key()
-            .to_encoded_point(false)
+            .to_sec1_point(false)
             .as_bytes()
             .to_vec();
 

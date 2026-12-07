@@ -20,8 +20,9 @@
 //! it passes. The checks gate seeding and key generation; a failure surfaces
 //! as `ERR_ENTROPY`.
 
+use core::convert::Infallible;
 use rand_chacha::ChaCha20Rng;
-use rand_core::{CryptoRng, RngCore, SeedableRng};
+use rand_core::{Rng, SeedableRng, TryCryptoRng, TryRng};
 use sha2::{Digest, Sha512};
 use zeroize::Zeroize;
 
@@ -196,26 +197,25 @@ fn health_check(raw: &[u8]) -> Result<(), HalError> {
     Ok(())
 }
 
-impl RngCore for Drbg {
-    fn next_u32(&mut self) -> u32 {
+impl TryRng for Drbg {
+    type Error = Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Infallible> {
         self.bump();
-        self.rng.next_u32()
+        Ok(self.rng.next_u32())
     }
-    fn next_u64(&mut self) -> u64 {
+    fn try_next_u64(&mut self) -> Result<u64, Infallible> {
         self.bump();
-        self.rng.next_u64()
+        Ok(self.rng.next_u64())
     }
-    fn fill_bytes(&mut self, dest: &mut [u8]) {
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Infallible> {
         self.bump();
-        self.rng.fill_bytes(dest)
-    }
-    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand_core::Error> {
-        self.bump();
-        self.rng.try_fill_bytes(dest)
+        self.rng.fill_bytes(dest);
+        Ok(())
     }
 }
 
-impl CryptoRng for Drbg {}
+impl TryCryptoRng for Drbg {}
 
 #[cfg(test)]
 mod tests {
