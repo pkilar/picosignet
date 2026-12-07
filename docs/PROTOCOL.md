@@ -144,7 +144,12 @@ armed), `secureBoot` (bootrom signed-boot enforcement burned), `glitchReset`
 `otpSecret:true` (mock secret) and the other three false.
 
 `selfTest` payload: `{"ok":bool,"tests":{"ed25519Kat","sha2Kat","aeadKat",
-"drbgHealth","flashCrc","otpSecret"}}` each `"pass"`/`"fail"`.
+"drbgHealth","flashCrc","otpSecret"}}` each `"pass"`/`"fail"`; `ok` is true only
+when all six pass. `drbgHealth` draws a fresh sample from the TRNG through the
+startup health tests and reseeds the DRBG with it. `flashCrc` checks every copy
+of the config, key and time-floor records (each must pass its CRC or be fully
+erased) and that the PIN-attempt log decodes, so it also fails after a torn
+write that left one copy damaged while the other still serves reads.
 
 ### Notable behaviors
 

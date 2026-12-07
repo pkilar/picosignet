@@ -983,20 +983,30 @@ impl<E: EntropySource, M: Monotonic, F: FlashStore> Hsm<E, M, F> {
         } else {
             "fail"
         };
-        let drbg = if self.drbg.is_seeded() {
-            "pass"
+        // Health-test the entropy source now (a fresh sample through the RCT
+        // and APT gates) rather than reporting a flag set at boot. A reseed
+        // that fails leaves the DRBG as it was.
+        let drbg_ok = if self.drbg.is_seeded() {
+            self.drbg.reseed(&mut self.entropy).is_ok()
         } else {
-            "fail"
+            self.drbg.seed(&mut self.entropy).is_ok()
         };
-        let flash_ok = storage::CONFIG.read_latest(&mut self.flash).is_ok();
+        let drbg = if drbg_ok { "pass" } else { "fail" };
+        // Every copy of every record checks out against its CRC (or is
+        // erased), and the PIN-attempt log decodes.
+        let flash_ok = [storage::CONFIG, storage::KEY, storage::TIME_FLOOR]
+            .iter()
+            .all(|pair| pair.copies_intact(&mut self.flash) == Ok(true))
+            && pin::count(&mut self.flash).is_ok();
         let flash = if flash_ok { "pass" } else { "fail" };
         let otp = if self.flash.device_secret().is_ok() {
             "pass"
         } else {
             "fail"
         };
-        let ok =
-            ed == "pass" && sha == "pass" && aead == "pass" && flash == "pass" && otp == "pass";
+        let ok = [ed, sha, aead, drbg, flash, otp]
+            .iter()
+            .all(|t| *t == "pass");
         HsmResponse::with(|r| {
             r.self_test = Some(SelfTestResp {
                 ok,
@@ -1383,7 +1393,7 @@ mod tests {
         )
     }
 
-    fn call<F: FlashStore>(hsm: &mut Hsm<MockEntropy, MockClock, F>, json: &str) -> Value {
+    fn call<E: EntropySource, F: FlashStore>(hsm: &mut Hsm<E, MockClock, F>, json: &str) -> Value {
         let out = hsm.process_line(json.as_bytes());
         serde_json::from_slice(&out).expect("response is valid JSON")
     }
@@ -2419,7 +2429,70 @@ mod tests {
         let mut h = boot();
         let r = call(&mut h, r#"{"hsm":{"selfTest":{}}}"#);
         assert_eq!(r["hsm"]["selfTest"]["ok"], true);
-        assert_eq!(r["hsm"]["selfTest"]["tests"]["ed25519Kat"], "pass");
+        for t in [
+            "ed25519Kat",
+            "sha2Kat",
+            "aeadKat",
+            "drbgHealth",
+            "flashCrc",
+            "otpSecret",
+        ] {
+            assert_eq!(r["hsm"]["selfTest"]["tests"][t], "pass", "{t}");
+        }
+    }
+
+    /// Entropy that can be switched to a stuck output after boot.
+    struct SwitchableEntropy {
+        inner: MockEntropy,
+        stuck: bool,
+    }
+
+    impl EntropySource for SwitchableEntropy {
+        fn fill_raw(&mut self, buf: &mut [u8]) -> Result<(), HalError> {
+            if self.stuck {
+                buf.fill(0x55);
+                Ok(())
+            } else {
+                self.inner.fill_raw(buf)
+            }
+        }
+    }
+
+    /// `ok` used to leave out drbgHealth, which itself only reported a flag
+    /// set at boot.
+    #[test]
+    fn self_test_fails_when_the_entropy_source_goes_stuck() {
+        let entropy = SwitchableEntropy {
+            inner: MockEntropy::new(1),
+            stuck: false,
+        };
+        let mut h = Hsm::boot(entropy, MockClock::new(), MockFlash::new());
+        let r = call(&mut h, r#"{"hsm":{"selfTest":{}}}"#);
+        assert_eq!(r["hsm"]["selfTest"]["ok"], true, "{r}");
+        h.entropy.stuck = true;
+        let r = call(&mut h, r#"{"hsm":{"selfTest":{}}}"#);
+        assert_eq!(r["hsm"]["selfTest"]["tests"]["drbgHealth"], "fail");
+        assert_eq!(r["hsm"]["selfTest"]["ok"], false);
+    }
+
+    /// flashCrc used to pass whenever reading the config did not error,
+    /// even with a copy failing its CRC.
+    #[test]
+    fn self_test_reports_a_corrupt_record_copy() {
+        let mut h = boot();
+        call(&mut h, r#"{"hsm":{"init":{"mode":"dev"}}}"#);
+        call(&mut h, r#"{"hsm":{"generateKey":{}}}"#);
+        let r = call(&mut h, r#"{"hsm":{"selfTest":{}}}"#);
+        assert_eq!(r["hsm"]["selfTest"]["tests"]["flashCrc"], "pass", "{r}");
+        // Damage one key copy; the device still loads from the other.
+        let (region, _) = storage::KEY
+            .read_latest_fail_closed_located(&mut h.flash)
+            .unwrap()
+            .unwrap();
+        h.flash.corrupt(region, 20, 0x00);
+        let r = call(&mut h, r#"{"hsm":{"selfTest":{}}}"#);
+        assert_eq!(r["hsm"]["selfTest"]["tests"]["flashCrc"], "fail");
+        assert_eq!(r["hsm"]["selfTest"]["ok"], false);
     }
 
     #[test]

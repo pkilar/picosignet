@@ -100,6 +100,18 @@ impl AbPair {
         }
     }
 
+    /// Whether each copy holds either a CRC-valid record or nothing (fully
+    /// erased). A torn or corrupted copy makes this false even when the other
+    /// copy still serves reads: the pair has lost its redundancy.
+    pub fn copies_intact<F: FlashStore>(&self, f: &mut F) -> Result<bool, HalError> {
+        for region in [self.a, self.b] {
+            if let RecordState::Invalid = read_record_state(f, region)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Write `payload` as a new record with `seq = max(existing)+1`, targeting
     /// the copy with the lower current seq so the newest prior record is
     /// preserved until this write completes.
