@@ -53,6 +53,9 @@ fail=0
 check() { if echo "$info" | grep -q "$1"; then echo "  ok: $2"; else echo "  FAIL: $2 (missing: $1)"; fail=1; fi; }
 
 check 'user certificate' 'type is user certificate'
+# ssh-keygen verifies the CA signature while parsing the certificate, so
+# reaching this line means OpenSSH accepted it; also pin the CA's key type.
+check 'using ecdsa-sha2-nistp384' 'CA key is ECDSA P-384'
 check 'Key ID: "golden-key-id"' 'key id'
 check 'force-command /usr/bin/true' 'critical option force-command'
 check 'permit-pty' 'extension permit-pty'

@@ -408,6 +408,11 @@ pub struct StatusResp {
     pub mode: String,
     #[serde(rename = "keyPresent")]
     pub key_present: bool,
+    /// SSH type of the stored CA key: `ecdsa-sha2-nistp384`, or `ssh-ed25519`
+    /// for a key from earlier firmware that must be rotated before the device
+    /// signs again. Absent without a key.
+    #[serde(rename = "keyType", skip_serializing_if = "Option::is_none")]
+    pub key_type: Option<String>,
     pub unlocked: bool,
     #[serde(rename = "clockSet")]
     pub clock_set: bool,
@@ -444,8 +449,8 @@ pub struct SelfTestResp {
 
 #[derive(Debug, Default, Serialize)]
 pub struct SelfTestDetails {
-    #[serde(rename = "ed25519Kat")]
-    pub ed25519_kat: String,
+    #[serde(rename = "p384Kat")]
+    pub p384_kat: String,
     #[serde(rename = "sha2Kat")]
     pub sha2_kat: String,
     #[serde(rename = "aeadKat")]

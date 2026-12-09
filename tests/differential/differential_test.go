@@ -134,6 +134,9 @@ func provisionDev(t *testing.T, unixTime int64) (*session, ssh.PublicKey) {
 	if err != nil {
 		t.Fatalf("parsing CA key %q: %v", caLine, err)
 	}
+	if caPub.Type() != ssh.KeyAlgoECDSA384 {
+		t.Fatalf("CA key type %q, want %q", caPub.Type(), ssh.KeyAlgoECDSA384)
+	}
 	st := hsmBody(t, s.call(`{"hsm":{"setTime":{"unixSeconds":`+itoa(unixTime)+`}}}`), "setTime")
 	if st["ok"] != true {
 		t.Fatalf("setTime: not acknowledged: %v", st)
@@ -269,6 +272,12 @@ func extractCert(t *testing.T, resp map[string]any) *ssh.Certificate {
 // trailing length).
 func verifyCASignature(t *testing.T, cert *ssh.Certificate, caPub ssh.PublicKey) {
 	t.Helper()
+	if cert.Signature == nil || cert.Signature.Format != ssh.KeyAlgoECDSA384 {
+		t.Fatalf("CA signature format %v, want %q", cert.Signature, ssh.KeyAlgoECDSA384)
+	}
+	if !bytes.Equal(cert.SignatureKey.Marshal(), caPub.Marshal()) {
+		t.Fatal("certificate signature key is not the device CA key")
+	}
 	if err := caPub.Verify(bytesForSigning(cert), cert.Signature); err != nil {
 		t.Fatalf("CA signature does not verify: %v", err)
 	}

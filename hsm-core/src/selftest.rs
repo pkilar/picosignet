@@ -1,26 +1,31 @@
 //! Cryptographic known-answer tests, surfaced by the `hsm.selfTest` command.
 //!
-//! Each returns `true` on pass. The Ed25519 and SHA-512 tests check against
-//! published vectors (RFC 8032 Test 1, FIPS 180-4 "abc"); the AEAD test is a
+//! Each returns `true` on pass. The P-384 and SHA-512 tests check against
+//! published vectors (RFC 6979 A.2.6, FIPS 180-4 "abc"); the AEAD test is a
 //! wrap/unwrap roundtrip with tamper rejection. The host unit tests below run
 //! the same checks, so a mis-transcribed vector fails CI rather than a device.
 
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use sha2::{Digest, Sha512};
 
-use crate::keys::CaKey;
-use crate::storage::WrapType;
-use crate::wrap::{dev_kek, unwrap_seed, wrap_seed};
+use crate::keys::{verify_raw, CaKey};
+use crate::storage::{KeyAlg, WrapType};
+use crate::wrap::{dev_kek, unwrap_secret, wrap_secret};
 
-/// RFC 8032 Ed25519 Test 1 secret seed.
-const ED_SEED: [u8; 32] = [
-    0x9d, 0x61, 0xb1, 0x9d, 0xef, 0xfd, 0x5a, 0x60, 0xba, 0x84, 0x4a, 0xf4, 0x92, 0xec, 0x2c, 0xc4,
-    0x44, 0x49, 0xc5, 0x69, 0x7b, 0x32, 0x69, 0x19, 0x70, 0x3b, 0xac, 0x03, 0x1c, 0xae, 0x7f, 0x60,
+/// RFC 6979 A.2.6 (P-384 with SHA-384) private key.
+const P384_X: [u8; 48] = [
+    0x6b, 0x9d, 0x3d, 0xad, 0x2e, 0x1b, 0x8c, 0x1c, 0x05, 0xb1, 0x98, 0x75, 0xb6, 0x65, 0x9f, 0x4d,
+    0xe2, 0x3c, 0x3b, 0x66, 0x7b, 0xf2, 0x97, 0xba, 0x9a, 0xa4, 0x77, 0x40, 0x78, 0x71, 0x37, 0xd8,
+    0x96, 0xd5, 0x72, 0x4e, 0x4c, 0x70, 0xa8, 0x25, 0xf8, 0x72, 0xc9, 0xea, 0x60, 0xd2, 0xed, 0xf5,
 ];
-/// RFC 8032 Ed25519 Test 1 public key (derived from `ED_SEED`).
-const ED_PUB: [u8; 32] = [
-    0xd7, 0x5a, 0x98, 0x01, 0x82, 0xb1, 0x0a, 0xb7, 0xd5, 0x4b, 0xfe, 0xd3, 0xc9, 0x64, 0x07, 0x3a,
-    0x0e, 0xe1, 0x72, 0xf3, 0xda, 0xa6, 0x23, 0x25, 0xaf, 0x02, 0x1a, 0x68, 0xf7, 0x07, 0x51, 0x1a,
+/// RFC 6979 A.2.6: the deterministic ECDSA P-384/SHA-384 signature of
+/// "sample" under `P384_X`, as `r || s`.
+const P384_SAMPLE_SIG: [u8; 96] = [
+    0x94, 0xed, 0xbb, 0x92, 0xa5, 0xec, 0xb8, 0xaa, 0xd4, 0x73, 0x6e, 0x56, 0xc6, 0x91, 0x91, 0x6b,
+    0x3f, 0x88, 0x14, 0x06, 0x66, 0xce, 0x9f, 0xa7, 0x3d, 0x64, 0xc4, 0xea, 0x95, 0xad, 0x13, 0x3c,
+    0x81, 0xa6, 0x48, 0x15, 0x2e, 0x44, 0xac, 0xf9, 0x6e, 0x36, 0xdd, 0x1e, 0x80, 0xfa, 0xbe, 0x46,
+    0x99, 0xef, 0x4a, 0xeb, 0x15, 0xf1, 0x78, 0xce, 0xa1, 0xfe, 0x40, 0xdb, 0x26, 0x03, 0x13, 0x8f,
+    0x13, 0x0e, 0x74, 0x0a, 0x19, 0x62, 0x45, 0x26, 0x20, 0x3b, 0x63, 0x51, 0xd0, 0xa3, 0xa9, 0x4f,
+    0xa3, 0x29, 0xc1, 0x45, 0x78, 0x6e, 0x67, 0x9e, 0x7b, 0x82, 0xc7, 0x1a, 0x38, 0x62, 0x8a, 0xc8,
 ];
 
 /// FIPS 180-4 SHA-512("abc").
@@ -31,20 +36,19 @@ const SHA512_ABC: [u8; 64] = [
     0x45, 0x4d, 0x44, 0x23, 0x64, 0x3c, 0xe8, 0x0e, 0x2a, 0x9a, 0xc9, 0x4f, 0xa5, 0x4c, 0xa4, 0x9f,
 ];
 
-/// Ed25519 KAT: derive the public key from a known seed (validates the curve
-/// arithmetic against a published vector) and verify a fresh signature.
-pub fn ed25519_kat() -> bool {
-    let ca = CaKey::from_seed(&ED_SEED);
-    if ca.public_bytes() != ED_PUB {
+/// P-384 KAT: the deterministic RFC 6979 signature of "sample" must equal the
+/// published one, which checks SHA-384, the nonce derivation and the base-point
+/// arithmetic; and it must verify under the public key the device derived from
+/// the published private key, which checks that derivation and verification.
+/// Certificates are signed with hedged nonces, so only this test uses the
+/// deterministic path.
+pub fn p384_kat() -> bool {
+    let Some(ca) = CaKey::from_secret(&P384_X) else {
         return false;
-    }
-    let sig = ca.sign(b"picosignet-selftest");
-    let vk = match VerifyingKey::from_bytes(&ca.public_bytes()) {
-        Ok(v) => v,
-        Err(_) => return false,
     };
-    vk.verify(b"picosignet-selftest", &Signature::from_bytes(&sig))
-        .is_ok()
+    ca.sign_rfc6979(b"sample") == P384_SAMPLE_SIG
+        && verify_raw(&ca.public_bytes(), b"sample", &P384_SAMPLE_SIG)
+        && !verify_raw(&ca.public_bytes(), b"sample2", &P384_SAMPLE_SIG)
 }
 
 /// SHA-512 KAT against the published "abc" digest.
@@ -53,26 +57,27 @@ pub fn sha512_kat() -> bool {
     d.as_slice() == SHA512_ABC
 }
 
-/// AEAD KAT: a wrap/unwrap roundtrip recovers the seed, and a tampered tag is
-/// rejected.
+/// AEAD KAT: a wrap/unwrap roundtrip of a P-384-shaped record recovers the
+/// secret, and a tampered tag is rejected.
 pub fn aead_kat() -> bool {
     let kek = dev_kek(&[0xA5; 32]);
-    let seed = [0x33u8; 32];
-    let pubkey = [0x44u8; 32];
-    let mut blob = wrap_seed(
+    let secret = [0x33u8; 48];
+    let pubkey = [0x44u8; 97];
+    let mut blob = wrap_secret(
         &kek,
-        &seed,
-        &pubkey,
+        KeyAlg::P384,
         WrapType::DevKek,
+        &secret,
+        &pubkey,
         &[0u8; 16],
         &[0u8; 12],
     );
-    match unwrap_seed(&kek, &blob) {
-        Ok(s) if *s == seed => {}
+    match unwrap_secret(&kek, &blob) {
+        Ok(s) if *s == secret => {}
         _ => return false,
     }
     blob.tag[0] ^= 0x01;
-    unwrap_seed(&kek, &blob).is_err()
+    unwrap_secret(&kek, &blob).is_err()
 }
 
 #[cfg(test)]
@@ -81,7 +86,7 @@ mod tests {
 
     #[test]
     fn all_kats_pass_on_host() {
-        assert!(ed25519_kat(), "ed25519 KAT");
+        assert!(p384_kat(), "p384 KAT");
         assert!(sha512_kat(), "sha512 KAT");
         assert!(aead_kat(), "aead KAT");
     }

@@ -141,6 +141,7 @@ type Status struct {
 	State          string `json:"state"`
 	Mode           string `json:"mode"`
 	KeyPresent     bool   `json:"keyPresent"`
+	KeyType        string `json:"keyType,omitempty"`
 	Unlocked       bool   `json:"unlocked"`
 	ClockSet       bool   `json:"clockSet"`
 	UnixSeconds    *int64 `json:"unixSeconds,omitempty"`
@@ -161,7 +162,7 @@ type SelfTestResp struct {
 }
 
 type SelfTestDetails struct {
-	Ed25519Kat string `json:"ed25519Kat"`
+	P384Kat    string `json:"p384Kat"`
 	Sha2Kat    string `json:"sha2Kat"`
 	AeadKat    string `json:"aeadKat"`
 	DrbgHealth string `json:"drbgHealth"`
