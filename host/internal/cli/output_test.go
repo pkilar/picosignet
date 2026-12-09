@@ -4,7 +4,9 @@ import (
 	"bufio"
 	"crypto/ed25519"
 	"crypto/rand"
+	"io"
 	"net"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -215,4 +217,53 @@ func roundTripErr(t *testing.T, reply string) error {
 	}
 	_, err = sendHsm(conn, &hsmproto.Request{Status: &hsmproto.Empty{}}, 2*time.Second)
 	return err
+}
+
+// captureStdout runs fn with os.Stdout redirected and returns what it printed.
+func captureStdout(t *testing.T, fn func() error) (string, error) {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	orig := os.Stdout
+	os.Stdout = w
+	defer func() { os.Stdout = orig }()
+	done := make(chan []byte)
+	go func() {
+		b, _ := io.ReadAll(r)
+		done <- b
+	}()
+	runErr := fn()
+	w.Close()
+	return string(<-done), runErr
+}
+
+func TestStatusReportsKeyTypeAndWarnsAboutEd25519(t *testing.T) {
+	for _, tc := range []struct {
+		keyType  string
+		wantWarn bool
+	}{
+		{"ecdsa-sha2-nistp384", false},
+		{"ssh-ed25519", true},
+	} {
+		t.Run(tc.keyType, func(t *testing.T) {
+			reply := `{"hsm":{"status":{"state":"prodLocked","mode":"prod","keyPresent":true,"keyType":"` +
+				tc.keyType + `","unlocked":false,"clockSet":false,"uptimeMs":1,"fwVersion":"0.4.0",` +
+				`"serial":"00","heapFreeBytes":0,"otpSecret":true,"glitchArmed":true,"secureBoot":true,"glitchReset":false}}}`
+			sock := serveReplies(t, reply)
+			out, err := captureStdout(t, func() error {
+				return cmdStatus([]string{"--bridge", "unix:" + sock, "--timeout", "2s"})
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(out, "key type:     "+tc.keyType+"\n") {
+				t.Errorf("key type line missing from:\n%s", out)
+			}
+			if got := strings.Contains(out, "generate-key --force"); got != tc.wantWarn {
+				t.Errorf("rotation warning shown = %t, want %t:\n%s", got, tc.wantWarn, out)
+			}
+		})
+	}
 }

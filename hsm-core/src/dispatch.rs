@@ -18,16 +18,16 @@ use zeroize::Zeroizing;
 use crate::cert::{build_certificate, CertParams};
 use crate::clock::Clock;
 use crate::hal::{EntropySource, FlashStore, HalError, Monotonic};
-use crate::keys::{authorized_line_from_pubkey, CaKey};
+use crate::keys::{self, authorized_line, CaKey, CaPublicKey};
 use crate::metrics;
 use crate::pin;
 use crate::proto::*;
 use crate::rng::Drbg;
 use crate::state::DeviceState;
-use crate::storage::{self, Argon2Params, DeviceConfig, KeyBlob, Mode, WrapType};
+use crate::storage::{self, Argon2Params, DeviceConfig, KeyAlg, KeyBlob, Mode, WrapType};
 use crate::timefloor::{self, TimeFloor};
 use crate::validate::validate;
-use crate::wrap::{dev_kek, pin_kek, unwrap_seed, wrap_seed};
+use crate::wrap::{dev_kek, pin_kek, unwrap_secret, wrap_secret};
 use crate::FW_VERSION;
 
 /// Default Argon2id work factors for production init. `m_cost` is in KiB;
@@ -52,9 +52,70 @@ const PIN_MAX: usize = 64;
 const MAX_ENTROPY_HEX: usize = 1024;
 const CA_COMMENT: &str = "picosignet-ca";
 
-/// The CA seed, the wrapping KEK, and the Argon2 salt (from the key blob)
-/// recovered by a successful PIN verification.
-type UnlockedSeed = (Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>, [u8; 16]);
+/// What a successful PIN verification recovers: the key record (whose salt
+/// derived `kek`), the CA secret it wraps, and the KEK.
+struct Unlocked {
+    blob: KeyBlob,
+    secret: Zeroizing<Vec<u8>>,
+    kek: Zeroizing<[u8; 32]>,
+}
+
+/// The CA key named by the stored key record. Readable while locked: the
+/// public half is stored in the clear.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StoredCa {
+    /// The P-384 CA public key.
+    P384(CaPublicKey),
+    /// An Ed25519 key written by earlier firmware. The device still unlocks
+    /// it and changes its PIN, so it can be rotated, but never signs with it or
+    /// serves its public key.
+    LegacyEd25519,
+}
+
+impl StoredCa {
+    /// `None` only if a P-384 record's public key has the wrong length, which
+    /// [`KeyBlob::from_bytes`] already rules out.
+    fn from_blob(kb: &KeyBlob) -> Option<StoredCa> {
+        Some(match kb.alg {
+            KeyAlg::P384 => StoredCa::P384(kb.pubkey.as_slice().try_into().ok()?),
+            KeyAlg::Ed25519 => StoredCa::LegacyEd25519,
+        })
+    }
+
+    fn key_type(self) -> &'static str {
+        match self {
+            StoredCa::P384(_) => keys::KEY_TYPE,
+            StoredCa::LegacyEd25519 => "ssh-ed25519",
+        }
+    }
+}
+
+/// The unlocked CA key.
+enum LiveCa {
+    P384(CaKey),
+    /// The stored key is a legacy Ed25519 one. Unlocking it enables only
+    /// rotation (`generateKey` with `force`) and `changePin`; the secret is
+    /// not kept.
+    LegacyEd25519,
+}
+
+/// Rebuild the live CA from a key record and its unwrapped secret. `None` if
+/// the secret is not a valid key or not the one the record's public key names.
+/// Only the device writes records and the AEAD authenticates them, so that
+/// would be a firmware bug; the key must not be used then.
+fn live_ca(blob: &KeyBlob, secret: &[u8]) -> Option<LiveCa> {
+    match blob.alg {
+        KeyAlg::Ed25519 => Some(LiveCa::LegacyEd25519),
+        KeyAlg::P384 => {
+            let ca = CaKey::from_secret(secret)?;
+            (ca.public_bytes().as_slice() == blob.pubkey.as_slice()).then_some(LiveCa::P384(ca))
+        }
+    }
+}
+
+/// Refusal for every use of a legacy Ed25519 CA key except rotation.
+const LEGACY_KEY_MSG: &str = "the CA key is Ed25519, which this firmware no longer signs with; \
+     unlock and rotate it with hsm.generateKey (force: true), then trust the new CA public key";
 
 // Management error codes (kept in lockstep with docs/PROTOCOL.md).
 const ERR_BAD_REQUEST: &str = "ERR_BAD_REQUEST";
@@ -62,6 +123,7 @@ const ERR_ALREADY_INIT: &str = "ERR_ALREADY_INIT";
 const ERR_NOT_INIT: &str = "ERR_NOT_INIT";
 const ERR_NO_KEY: &str = "ERR_NO_KEY";
 const ERR_KEY_EXISTS: &str = "ERR_KEY_EXISTS";
+const ERR_LEGACY_KEY: &str = "ERR_LEGACY_KEY";
 const ERR_LOCKED: &str = "ERR_LOCKED";
 const ERR_BAD_PIN: &str = "ERR_BAD_PIN";
 const ERR_LOCKED_OUT: &str = "ERR_LOCKED_OUT";
@@ -81,10 +143,10 @@ pub struct Hsm<E: EntropySource, M: Monotonic, F: FlashStore> {
     state: DeviceState,
     config: Option<DeviceConfig>,
     /// Live CA key (present in DevReady-with-key and ProdReady).
-    ca: Option<CaKey>,
-    /// CA public key, cached from the (clear) blob field so `getPublicKey`
-    /// works while locked.
-    ca_pubkey: Option<[u8; 32]>,
+    ca: Option<LiveCa>,
+    /// The stored CA key, cached from the (clear) record so `getPublicKey`
+    /// and `status` work while locked.
+    stored_ca: Option<StoredCa>,
     /// The key-encryption key for wrapping *new* keys: the dev KEK in dev mode,
     /// or the Argon2id(PIN) KEK cached after a successful prod unlock.
     wrap_kek: Option<Zeroizing<[u8; 32]>>,
@@ -131,7 +193,7 @@ impl<E: EntropySource, M: Monotonic, F: FlashStore> Hsm<E, M, F> {
             state: DeviceState::Uninitialized,
             config: None,
             ca: None,
-            ca_pubkey: None,
+            stored_ca: None,
             wrap_kek: None,
             wrap_salt: None,
             pin_backoff_until_ms: 0,
@@ -222,7 +284,15 @@ impl<E: EntropySource, M: Monotonic, F: FlashStore> Hsm<E, M, F> {
                 return;
             }
         };
-        self.ca_pubkey = keyblob.as_ref().map(|kb| kb.pubkey);
+        let stored_ca = match keyblob.as_ref().map(StoredCa::from_blob) {
+            None => None,
+            Some(Some(stored)) => Some(stored),
+            Some(None) => {
+                self.enter_storage_fault();
+                return;
+            }
+        };
+        self.stored_ca = stored_ca;
         // The salt lives in the key blob (v2); a cached KEK is only meaningful
         // alongside it. Both are re-established below per mode.
         self.wrap_salt = None;
@@ -247,8 +317,8 @@ impl<E: EntropySource, M: Monotonic, F: FlashStore> Hsm<E, M, F> {
                         if let Ok(secret) = self.flash.device_secret() {
                             let kek = dev_kek(&secret);
                             if let Some(kb) = keyblob {
-                                if let Ok(seed) = unwrap_seed(&kek, &kb) {
-                                    self.ca = Some(CaKey::from_seed(&seed));
+                                if let Ok(secret) = unwrap_secret(&kek, &kb) {
+                                    self.ca = live_ca(&kb, &secret);
                                 }
                             }
                             self.wrap_kek = Some(kek);
@@ -343,8 +413,28 @@ impl<E: EntropySource, M: Monotonic, F: FlashStore> Hsm<E, M, F> {
 
     // ---- signer path ------------------------------------------------------
 
+    /// The P-384 CA key and its stored public key, when the device can sign.
+    fn signer(&self) -> Option<(&CaKey, &CaPublicKey)> {
+        if !self.state.signer_ready() {
+            return None;
+        }
+        match (&self.ca, &self.stored_ca) {
+            (Some(LiveCa::P384(ca)), Some(StoredCa::P384(pubkey))) => Some((ca, pubkey)),
+            _ => None,
+        }
+    }
+
+    /// Why the signer path refuses: a legacy key, or no unlocked key.
+    fn signer_unavailable(&self) -> Response {
+        if self.stored_ca == Some(StoredCa::LegacyEd25519) {
+            Response::error(LEGACY_KEY_MSG)
+        } else {
+            Response::error("CA signer is not initialized; call LoadKeySigner first")
+        }
+    }
+
     fn handle_ping(&self) -> Response {
-        let signer_loaded = self.state.signer_ready() && self.ca.is_some() && self.clock.is_set();
+        let signer_loaded = self.signer().is_some() && self.clock.is_set();
         Response {
             pong: Some(PingResponse { signer_loaded }),
             ..Default::default()
@@ -359,7 +449,7 @@ impl<E: EntropySource, M: Monotonic, F: FlashStore> Hsm<E, M, F> {
     }
 
     fn handle_load_key_signer(&self) -> Response {
-        if self.state.signer_ready() && self.ca.is_some() {
+        if self.signer().is_some() {
             Response {
                 load_key_signer: Some(LoadKeySignerResponse {
                     success: true,
@@ -368,13 +458,13 @@ impl<E: EntropySource, M: Monotonic, F: FlashStore> Hsm<E, M, F> {
                 ..Default::default()
             }
         } else {
-            Response::error("CA signer is not initialized; call LoadKeySigner first")
+            self.signer_unavailable()
         }
     }
 
     fn handle_sign(&mut self, req: EnclaveSigningRequest) -> Response {
-        if !self.state.signer_ready() || self.ca.is_none() {
-            return Response::error("CA signer is not initialized; call LoadKeySigner first");
+        if self.signer().is_none() {
+            return self.signer_unavailable();
         }
         let now = match self.clock.now_unix(&self.mono) {
             Some(t) => t,
@@ -416,11 +506,12 @@ impl<E: EntropySource, M: Monotonic, F: FlashStore> Hsm<E, M, F> {
             critical_options: &v.critical_options,
             extensions: &v.extensions,
         };
-        let ca = self.ca.as_ref().expect("checked above");
-        let Some(ca_pub) = self.ca_pubkey else {
-            return Response::error("CA signer is not initialized; call LoadKeySigner first");
+        // Borrow the fields directly so the DRBG can hedge the signature.
+        let (Some(LiveCa::P384(ca)), Some(StoredCa::P384(ca_pub))) = (&self.ca, &self.stored_ca)
+        else {
+            return self.signer_unavailable();
         };
-        let Some(line) = build_certificate(&params, ca, &ca_pub) else {
+        let Some(line) = build_certificate(&params, ca, ca_pub, &mut self.drbg) else {
             return Response::error("internal error: certificate signature failed its self-check");
         };
         Response {
@@ -608,14 +699,25 @@ impl<E: EntropySource, M: Monotonic, F: FlashStore> Hsm<E, M, F> {
                     Ok(s) => s,
                     Err(_) => return HsmResponse::err(ERR_INTERNAL, "device secret unavailable"),
                 };
-                let (seed, ca) = CaKey::generate(&mut self.drbg);
+                let Some((ca_secret, ca)) = CaKey::generate(&mut self.drbg) else {
+                    return HsmResponse::err(ERR_ENTROPY, "CA key generation failed");
+                };
                 let pubkey = ca.public_bytes();
+                drop(ca); // locked until unlock
                 let kek = match pin_kek(pin.as_bytes(), &salt, &DEFAULT_ARGON, &secret) {
                     Ok(k) => k,
                     Err(_) => return HsmResponse::err(ERR_INTERNAL, "key derivation failed"),
                 };
                 let nonce = self.drbg.random_array::<12>();
-                let blob = wrap_seed(&kek, &seed, &pubkey, WrapType::PinKek, &salt, &nonce);
+                let blob = wrap_secret(
+                    &kek,
+                    KeyAlg::P384,
+                    WrapType::PinKek,
+                    ca_secret.as_slice(),
+                    &pubkey,
+                    &salt,
+                    &nonce,
+                );
 
                 // Write the key first, then config: a config present on boot
                 // therefore always implies a key present. The salt rides inside
@@ -642,7 +744,7 @@ impl<E: EntropySource, M: Monotonic, F: FlashStore> Hsm<E, M, F> {
                 self.reset_pin_counter_best_effort();
 
                 self.config = Some(cfg);
-                self.ca_pubkey = Some(pubkey);
+                self.stored_ca = Some(StoredCa::P384(pubkey));
                 self.ca = None; // locked until unlock
                 self.wrap_kek = None;
                 self.wrap_salt = None;
@@ -663,7 +765,7 @@ impl<E: EntropySource, M: Monotonic, F: FlashStore> Hsm<E, M, F> {
         match self.state {
             DeviceState::StorageFault => storage_fault(),
             DeviceState::DevReady | DeviceState::ProdReady => {
-                if self.ca_pubkey.is_some() && !req.force {
+                if self.stored_ca.is_some() && !req.force {
                     return HsmResponse::err(ERR_KEY_EXISTS, "key already exists; pass force=true");
                 }
                 let wrap_type = match self.config.map(|c| c.mode) {
@@ -687,23 +789,33 @@ impl<E: EntropySource, M: Monotonic, F: FlashStore> Hsm<E, M, F> {
                         return HsmResponse::err(ERR_LOCKED, "unlock the device first");
                     }
                 };
-                let (seed, ca) = CaKey::generate(&mut self.drbg);
+                let Some((ca_secret, ca)) = CaKey::generate(&mut self.drbg) else {
+                    return HsmResponse::err(ERR_ENTROPY, "CA key generation failed");
+                };
                 let pubkey = ca.public_bytes();
                 let nonce = self.drbg.random_array::<12>();
                 // The dev KEK takes no salt, so nothing reads a dev blob's salt.
                 // Fill it from the DRBG rather than store a constant; draw it
-                // last so the seed and nonce draws are unchanged.
+                // last so the secret and nonce draws are unchanged.
                 let salt = pin_salt.unwrap_or_else(|| self.drbg.random_array::<16>());
-                let blob = wrap_seed(&kek, &seed, &pubkey, wrap_type, &salt, &nonce);
+                let blob = wrap_secret(
+                    &kek,
+                    KeyAlg::P384,
+                    wrap_type,
+                    ca_secret.as_slice(),
+                    &pubkey,
+                    &salt,
+                    &nonce,
+                );
                 if storage::KEY
                     .write(&mut self.flash, &blob.to_bytes())
                     .is_err()
                 {
                     return HsmResponse::err(ERR_FLASH, "failed to write key");
                 }
-                let line = ca.authorized_line(CA_COMMENT);
-                self.ca = Some(ca);
-                self.ca_pubkey = Some(pubkey);
+                let line = authorized_line(&pubkey, CA_COMMENT);
+                self.ca = Some(LiveCa::P384(ca));
+                self.stored_ca = Some(StoredCa::P384(pubkey));
                 HsmResponse::with(|r| {
                     r.generate_key = Some(GenerateKeyResp {
                         ok: true,
@@ -721,12 +833,13 @@ impl<E: EntropySource, M: Monotonic, F: FlashStore> Hsm<E, M, F> {
     }
 
     fn hsm_get_public_key(&self) -> HsmResponse {
-        match self.ca_pubkey {
-            Some(pk) => HsmResponse::with(|r| {
+        match self.stored_ca {
+            Some(StoredCa::P384(pk)) => HsmResponse::with(|r| {
                 r.get_public_key = Some(PublicKeyResp {
-                    public_key: authorized_line_from_pubkey(&pk, CA_COMMENT),
+                    public_key: authorized_line(&pk, CA_COMMENT),
                 })
             }),
+            Some(StoredCa::LegacyEd25519) => HsmResponse::err(ERR_LEGACY_KEY, LEGACY_KEY_MSG),
             None => HsmResponse::err(ERR_NO_KEY, "no CA key present"),
         }
     }
@@ -738,10 +851,16 @@ impl<E: EntropySource, M: Monotonic, F: FlashStore> Hsm<E, M, F> {
                 HsmResponse::with(|r| r.unlock = Some(UnlockResp { ok: true }))
             }
             DeviceState::ProdLocked => match self.verify_pin(&req.pin) {
-                Ok((seed, kek, salt)) => {
-                    self.ca = Some(CaKey::from_seed(&seed));
-                    self.wrap_kek = Some(kek);
-                    self.wrap_salt = Some(salt);
+                Ok(unlocked) => {
+                    let Some(ca) = live_ca(&unlocked.blob, &unlocked.secret) else {
+                        return HsmResponse::err(
+                            ERR_INTERNAL,
+                            "stored CA key does not match its public key",
+                        );
+                    };
+                    self.ca = Some(ca);
+                    self.wrap_kek = Some(unlocked.kek);
+                    self.wrap_salt = Some(unlocked.blob.salt);
                     self.state = DeviceState::ProdReady;
                     HsmResponse::with(|r| r.unlock = Some(UnlockResp { ok: true }))
                 }
@@ -876,7 +995,8 @@ impl<E: EntropySource, M: Monotonic, F: FlashStore> Hsm<E, M, F> {
         let resp = StatusResp {
             state: self.state.as_str().to_string(),
             mode: mode.to_string(),
-            key_present: self.ca_pubkey.is_some(),
+            key_present: self.stored_ca.is_some(),
+            key_type: self.stored_ca.map(|k| k.key_type().to_string()),
             unlocked: self.ca.is_some(),
             clock_set: self.clock.is_set(),
             unix_seconds,
@@ -915,9 +1035,12 @@ impl<E: EntropySource, M: Monotonic, F: FlashStore> Hsm<E, M, F> {
             );
         }
         let was_ready = self.state == DeviceState::ProdReady;
-        let (seed, _old_kek, _old_salt) = match self.verify_pin(&req.current_pin) {
+        let unlocked = match self.verify_pin(&req.current_pin) {
             Ok(v) => v,
             Err(resp) => return resp,
+        };
+        let Some(live) = live_ca(&unlocked.blob, &unlocked.secret) else {
+            return HsmResponse::err(ERR_INTERNAL, "stored CA key does not match its public key");
         };
         // Re-wrap under a fresh salt and the new PIN.
         if self.prepare_keygen_entropy().is_err() {
@@ -933,19 +1056,18 @@ impl<E: EntropySource, M: Monotonic, F: FlashStore> Hsm<E, M, F> {
             Ok(k) => k,
             Err(_) => return HsmResponse::err(ERR_INTERNAL, "key derivation failed"),
         };
-        let pubkey = match self.ca_pubkey {
-            Some(p) => p,
-            None => return HsmResponse::err(ERR_NO_KEY, "no CA key present"),
-        };
         let nonce = self.drbg.random_array::<12>();
         // The new salt rides inside the key blob, so rotation is a single atomic
         // KEY-record write: there is no separate config write that could tear
-        // and strand the seed under a salt the device can no longer reconstruct.
-        let blob = wrap_seed(
+        // and strand the secret under a salt the device can no longer
+        // reconstruct. The key keeps its algorithm: a legacy Ed25519 key stays
+        // one until `generateKey` replaces it.
+        let blob = wrap_secret(
             &new_kek,
-            &seed,
-            &pubkey,
+            unlocked.blob.alg,
             WrapType::PinKek,
+            &unlocked.secret,
+            &unlocked.blob.pubkey,
             &new_salt,
             &nonce,
         );
@@ -957,7 +1079,7 @@ impl<E: EntropySource, M: Monotonic, F: FlashStore> Hsm<E, M, F> {
         }
         self.reset_pin_counter_best_effort();
         if was_ready {
-            self.ca = Some(CaKey::from_seed(&seed));
+            self.ca = Some(live);
             self.wrap_kek = Some(new_kek);
             self.wrap_salt = Some(new_salt);
             self.state = DeviceState::ProdReady;
@@ -983,7 +1105,7 @@ impl<E: EntropySource, M: Monotonic, F: FlashStore> Hsm<E, M, F> {
     }
 
     fn hsm_self_test(&mut self) -> HsmResponse {
-        let ed = if crate::selftest::ed25519_kat() {
+        let p384 = if crate::selftest::p384_kat() {
             "pass"
         } else {
             "fail"
@@ -1019,14 +1141,14 @@ impl<E: EntropySource, M: Monotonic, F: FlashStore> Hsm<E, M, F> {
         } else {
             "fail"
         };
-        let ok = [ed, sha, aead, drbg, flash, otp]
+        let ok = [p384, sha, aead, drbg, flash, otp]
             .iter()
             .all(|t| *t == "pass");
         HsmResponse::with(|r| {
             r.self_test = Some(SelfTestResp {
                 ok,
                 tests: SelfTestDetails {
-                    ed25519_kat: ed.to_string(),
+                    p384_kat: p384.to_string(),
                     sha2_kat: sha.to_string(),
                     aead_kat: aead.to_string(),
                     drbg_health: drbg.to_string(),
@@ -1097,7 +1219,7 @@ impl<E: EntropySource, M: Monotonic, F: FlashStore> Hsm<E, M, F> {
         let time_gone = matches!(storage::TIME_FLOOR.read_latest(&mut self.flash), Ok(None));
 
         if key_gone && cfg_ok && time_ok && pin_ok && cfg_gone && time_gone {
-            self.ca_pubkey = None;
+            self.stored_ca = None;
             self.config = None;
             self.time_floor = None;
             self.trusted_time_floor_unavailable = false;
@@ -1124,7 +1246,7 @@ impl<E: EntropySource, M: Monotonic, F: FlashStore> Hsm<E, M, F> {
     /// Argon2id work. It has a real failure-relative deadline in RAM and is
     /// conservatively reconstructed from the persisted counter on boot.
     #[allow(clippy::result_large_err)] // HsmResponse is the natural error payload here
-    fn verify_pin(&mut self, pin_str: &str) -> Result<UnlockedSeed, HsmResponse> {
+    fn verify_pin(&mut self, pin_str: &str) -> Result<Unlocked, HsmResponse> {
         let cfg = self.config.expect("prod implies config");
 
         let prior_failures = match pin::count(&mut self.flash) {
@@ -1181,10 +1303,10 @@ impl<E: EntropySource, M: Monotonic, F: FlashStore> Hsm<E, M, F> {
             Ok(k) => k,
             Err(_) => return Err(HsmResponse::err(ERR_INTERNAL, "key derivation failed")),
         };
-        match unwrap_seed(&kek, &blob) {
-            Ok(seed) => {
+        match unwrap_secret(&kek, &blob) {
+            Ok(secret) => {
                 self.reset_pin_counter_best_effort();
-                Ok((seed, kek, blob.salt))
+                Ok(Unlocked { blob, secret, kek })
             }
             Err(_) => {
                 let max = cfg.max_retries as u32;
@@ -1198,7 +1320,7 @@ impl<E: EntropySource, M: Monotonic, F: FlashStore> Hsm<E, M, F> {
                         // unreadable; otherwise surface a hard error rather than
                         // pretending the CA key was destroyed.
                         if self.erase_key_verified() {
-                            self.ca_pubkey = None;
+                            self.stored_ca = None;
                         } else {
                             return Err(pin_error(
                                 ERR_FLASH,
@@ -1270,7 +1392,7 @@ impl<E: EntropySource, M: Monotonic, F: FlashStore> Hsm<E, M, F> {
     fn enter_storage_fault(&mut self) {
         self.drop_live_secrets();
         self.config = None;
-        self.ca_pubkey = None;
+        self.stored_ca = None;
         self.pin_backoff_until_ms = 0;
         self.state = DeviceState::StorageFault;
     }
@@ -1394,10 +1516,10 @@ fn hexval(c: u8) -> Option<u8> {
 mod tests {
     use super::*;
     use crate::hal::Region;
+    use crate::keys::{parse_signature_blob, verify_raw};
     use crate::sshwire::{b64_decode, b64_encode, put_string, Reader};
     use crate::testhal::{MockClock, MockEntropy, MockFlash};
     use alloc::vec;
-    use ed25519_dalek::{Signature, Verifier, VerifyingKey};
     use serde_json::Value;
 
     fn boot() -> Hsm<MockEntropy, MockClock, MockFlash> {
@@ -1427,15 +1549,16 @@ mod tests {
         format!("ssh-ed25519 {} user@host", b64_encode(&blob))
     }
 
-    fn ca_pub_from_line(line: &str) -> [u8; 32] {
-        let b64 = line.split(' ').nth(1).unwrap();
-        let raw = b64_decode(b64).unwrap();
+    fn ca_pub_from_line(line: &str) -> CaPublicKey {
+        let mut fields = line.split(' ');
+        assert_eq!(fields.next(), Some(keys::KEY_TYPE));
+        let raw = b64_decode(fields.next().unwrap()).unwrap();
         let mut r = Reader::new(&raw);
-        assert_eq!(r.read_string().unwrap(), b"ssh-ed25519");
-        let pk = r.read_string().unwrap();
-        let mut out = [0u8; 32];
-        out.copy_from_slice(pk);
-        out
+        assert_eq!(r.read_string().unwrap(), keys::KEY_TYPE.as_bytes());
+        assert_eq!(r.read_string().unwrap(), b"nistp384");
+        let pk = r.read_string().unwrap().try_into().unwrap();
+        assert!(r.is_empty());
+        pk
     }
 
     struct CertFields {
@@ -1448,7 +1571,7 @@ mod tests {
 
     /// Walk an ed25519-user certificate, verify the CA signature, and return the
     /// decoded fields.
-    fn verify_and_decode(cert_line: &str, ca_pub: &[u8; 32]) -> CertFields {
+    fn verify_and_decode(cert_line: &str, ca_pub: &CaPublicKey) -> CertFields {
         let (algo, b64) = cert_line.split_once(' ').unwrap();
         assert_eq!(algo, "ssh-ed25519-cert-v01@openssh.com");
         let raw = b64_decode(b64).unwrap();
@@ -1465,18 +1588,17 @@ mod tests {
         r.read_string().unwrap(); // critical options
         r.read_string().unwrap(); // extensions
         r.read_string().unwrap(); // reserved
-        r.read_string().unwrap(); // signature key
+        assert_eq!(r.read_string().unwrap(), keys::public_blob(ca_pub)); // signature key
         let signed_len = r.position();
         let sig_field = r.read_string().unwrap();
         assert!(r.is_empty(), "no trailing bytes after signature");
 
         // Verify the CA signature over the bytes-for-signing prefix.
-        let mut sr = Reader::new(sig_field);
-        assert_eq!(sr.read_string().unwrap(), b"ssh-ed25519");
-        let sig = sr.read_string().unwrap();
-        let vk = VerifyingKey::from_bytes(ca_pub).unwrap();
-        vk.verify(&raw[..signed_len], &Signature::from_slice(sig).unwrap())
-            .expect("CA signature verifies");
+        let sig = parse_signature_blob(sig_field);
+        assert!(
+            verify_raw(ca_pub, &raw[..signed_len], &sig),
+            "CA signature verifies"
+        );
 
         // Decode the principals list.
         let mut pr = Reader::new(&principals_blob);
@@ -1516,7 +1638,8 @@ mod tests {
         let ok = call(&mut h, &sign_request("1h"));
         assert!(ok["signSshKey"]["signed_key"].is_string(), "{ok}");
         // Stand-in for a fault: the live key no longer matches the record.
-        h.ca_pubkey = Some(CaKey::from_seed(&[7u8; 32]).public_bytes());
+        let other = CaKey::from_secret(&[7u8; 48]).unwrap().public_bytes();
+        h.stored_ca = Some(StoredCa::P384(other));
         let r = call(&mut h, &sign_request("1h"));
         assert_eq!(
             r["error"],
@@ -2343,7 +2466,7 @@ mod tests {
             drop(h);
             let h = Hsm::boot(MockEntropy::new(3), MockClock::new(), &mut flash);
             assert_eq!(h.state(), DeviceState::ProdLocked);
-            assert!(h.ca_pubkey.is_some());
+            assert!(h.stored_ca.is_some());
         }
     }
 
@@ -2516,7 +2639,7 @@ mod tests {
         let r = call(&mut h, r#"{"hsm":{"selfTest":{}}}"#);
         assert_eq!(r["hsm"]["selfTest"]["ok"], true);
         for t in [
-            "ed25519Kat",
+            "p384Kat",
             "sha2Kat",
             "aeadKat",
             "drbgHealth",
@@ -2738,5 +2861,299 @@ mod tests {
         let s = call(&mut h, r#"{"hsm":{"status":{}}}"#);
         assert_eq!(s["hsm"]["status"]["keyPresent"], true);
         assert_eq!(s["hsm"]["status"]["state"], "lockedOut");
+    }
+
+    /// Replace the key record with an Ed25519 one of the kind earlier firmware
+    /// wrote, under the same KEK and salt the device would use.
+    fn plant_legacy_ed25519(flash: &mut MockFlash, pin: Option<&str>) -> [u8; 32] {
+        let legacy_pub = [0x5Eu8; 32];
+        let otp = flash.device_secret().unwrap();
+        let (kek, wrap_type, salt) = match pin {
+            Some(pin) => {
+                let current = storage::KEY.read_latest(flash).unwrap().unwrap();
+                let salt = KeyBlob::from_bytes(&current).unwrap().salt;
+                let kek = pin_kek(pin.as_bytes(), &salt, &DEFAULT_ARGON, &otp).unwrap();
+                (kek, WrapType::PinKek, salt)
+            }
+            None => (dev_kek(&otp), WrapType::DevKek, [0u8; 16]),
+        };
+        let blob = wrap_secret(
+            &kek,
+            KeyAlg::Ed25519,
+            wrap_type,
+            &[0x42; 32],
+            &legacy_pub,
+            &salt,
+            &[3; 12],
+        );
+        assert_eq!(blob.to_bytes().len(), 109, "the Ed25519 record size");
+        storage::KEY.write(flash, &blob.to_bytes()).unwrap();
+        legacy_pub
+    }
+
+    fn stored_blob(flash: &mut MockFlash) -> KeyBlob {
+        KeyBlob::from_bytes(&storage::KEY.read_latest(flash).unwrap().unwrap()).unwrap()
+    }
+
+    /// The signer path refuses a legacy key with the rotation hint, whatever
+    /// its lock state.
+    fn assert_signer_refuses_legacy<F: FlashStore>(h: &mut Hsm<MockEntropy, MockClock, F>) {
+        let ping = call(h, r#"{"ping":{}}"#);
+        assert_eq!(ping["pong"]["signerLoaded"], false, "{ping}");
+        assert_eq!(call(h, r#"{"loadKeySigner":{}}"#)["error"], LEGACY_KEY_MSG);
+        let sign = call(h, &sign_request("1h"));
+        assert_eq!(sign["error"], LEGACY_KEY_MSG, "{sign}");
+        assert!(sign.get("signSshKey").is_none());
+        let pk = call(h, r#"{"hsm":{"getPublicKey":{}}}"#);
+        assert_eq!(pk["hsm"]["error"]["code"], "ERR_LEGACY_KEY", "{pk}");
+    }
+
+    /// A production device upgraded from Ed25519 firmware keeps its key
+    /// record and PIN, refuses to sign with the old key, and moves to P-384
+    /// with `generateKey` (force) after unlocking.
+    #[test]
+    fn legacy_ed25519_prod_key_unlocks_refuses_and_rotates() {
+        let mut flash = MockFlash::new();
+        {
+            let mut h = Hsm::boot(MockEntropy::new(1), MockClock::new(), &mut flash);
+            let r = call(
+                &mut h,
+                r#"{"hsm":{"init":{"mode":"prod","pin":"hunter2"}}}"#,
+            );
+            assert_eq!(r["hsm"]["init"]["ok"], true, "{r}");
+        }
+        let legacy_pub = plant_legacy_ed25519(&mut flash, Some("hunter2"));
+
+        let mut h = Hsm::boot(MockEntropy::new(2), MockClock::new(), &mut flash);
+        call(&mut h, r#"{"hsm":{"setTime":{"unixSeconds":1700000000}}}"#);
+        let s = call(&mut h, r#"{"hsm":{"status":{}}}"#);
+        assert_eq!(s["hsm"]["status"]["state"], "prodLocked");
+        assert_eq!(s["hsm"]["status"]["keyPresent"], true);
+        assert_eq!(s["hsm"]["status"]["keyType"], "ssh-ed25519");
+        assert_signer_refuses_legacy(&mut h);
+        let early = call(&mut h, r#"{"hsm":{"generateKey":{"force":true}}}"#);
+        assert_eq!(early["hsm"]["error"]["code"], "ERR_LOCKED", "{early}");
+
+        // The old PIN still unlocks, and unlocking does not make it sign.
+        let u = call(&mut h, r#"{"hsm":{"unlock":{"pin":"hunter2"}}}"#);
+        assert_eq!(u["hsm"]["unlock"]["ok"], true, "{u}");
+        let s = call(&mut h, r#"{"hsm":{"status":{}}}"#);
+        assert_eq!(s["hsm"]["status"]["unlocked"], true);
+        assert_signer_refuses_legacy(&mut h);
+
+        // A PIN change keeps the key as it is: still Ed25519, same public key.
+        let c = call(
+            &mut h,
+            r#"{"hsm":{"changePin":{"currentPin":"hunter2","newPin":"correct horse"}}}"#,
+        );
+        assert_eq!(c["hsm"]["changePin"]["ok"], true, "{c}");
+        assert_signer_refuses_legacy(&mut h);
+
+        // Rotation needs force, like any key replacement.
+        let r = call(&mut h, r#"{"hsm":{"generateKey":{}}}"#);
+        assert_eq!(r["hsm"]["error"]["code"], "ERR_KEY_EXISTS", "{r}");
+        let r = call(&mut h, r#"{"hsm":{"generateKey":{"force":true}}}"#);
+        let ca_line = r["hsm"]["generateKey"]["publicKey"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let ca_pub = ca_pub_from_line(&ca_line);
+        let s = call(&mut h, r#"{"hsm":{"status":{}}}"#);
+        assert_eq!(s["hsm"]["status"]["keyType"], "ecdsa-sha2-nistp384");
+        let pk = call(&mut h, r#"{"hsm":{"getPublicKey":{}}}"#);
+        assert_eq!(pk["hsm"]["getPublicKey"]["publicKey"], ca_line);
+        let signed = call(&mut h, &sign_request("1h"));
+        verify_and_decode(
+            signed["signSshKey"]["signed_key"].as_str().unwrap(),
+            &ca_pub,
+        );
+        drop(h);
+
+        // The rotated record is P-384 under the changed PIN.
+        let blob = stored_blob(&mut flash);
+        assert_eq!(blob.alg, KeyAlg::P384);
+        assert_ne!(blob.pubkey.as_slice(), legacy_pub.as_slice());
+        let mut h = Hsm::boot(MockEntropy::new(3), MockClock::new(), &mut flash);
+        call(&mut h, r#"{"hsm":{"setTime":{"unixSeconds":1700000000}}}"#);
+        let old = call(&mut h, r#"{"hsm":{"unlock":{"pin":"hunter2"}}}"#);
+        assert_eq!(old["hsm"]["error"]["code"], "ERR_BAD_PIN", "{old}");
+        advance(&mut h, 60);
+        let u = call(&mut h, r#"{"hsm":{"unlock":{"pin":"correct horse"}}}"#);
+        assert_eq!(u["hsm"]["unlock"]["ok"], true, "{u}");
+        let signed = call(&mut h, &sign_request("1h"));
+        verify_and_decode(
+            signed["signSshKey"]["signed_key"].as_str().unwrap(),
+            &ca_pub,
+        );
+    }
+
+    /// The PIN change on a legacy key rewrites the record with the same
+    /// algorithm and public key, so nothing about the key changes but its
+    /// wrap.
+    #[test]
+    fn legacy_ed25519_change_pin_keeps_the_key() {
+        let mut flash = MockFlash::new();
+        {
+            let mut h = Hsm::boot(MockEntropy::new(1), MockClock::new(), &mut flash);
+            call(
+                &mut h,
+                r#"{"hsm":{"init":{"mode":"prod","pin":"hunter2"}}}"#,
+            );
+        }
+        let legacy_pub = plant_legacy_ed25519(&mut flash, Some("hunter2"));
+        {
+            let mut h = Hsm::boot(MockEntropy::new(2), MockClock::new(), &mut flash);
+            let c = call(
+                &mut h,
+                r#"{"hsm":{"changePin":{"currentPin":"hunter2","newPin":"654321"}}}"#,
+            );
+            assert_eq!(c["hsm"]["changePin"]["ok"], true, "{c}");
+            assert_eq!(h.state(), DeviceState::ProdLocked);
+        }
+        let blob = stored_blob(&mut flash);
+        assert_eq!(blob.alg, KeyAlg::Ed25519);
+        assert_eq!(blob.pubkey.as_slice(), legacy_pub.as_slice());
+        let otp = flash.device_secret().unwrap();
+        let kek = pin_kek(b"654321", &blob.salt, &DEFAULT_ARGON, &otp).unwrap();
+        assert_eq!(*unwrap_secret(&kek, &blob).unwrap(), [0x42; 32]);
+    }
+
+    /// A dev-mode device with a legacy key reports it, refuses to sign, and
+    /// rotates without a PIN.
+    #[test]
+    fn legacy_ed25519_dev_key_refuses_and_rotates() {
+        let mut flash = MockFlash::new();
+        {
+            let mut h = Hsm::boot(MockEntropy::new(1), MockClock::new(), &mut flash);
+            call(&mut h, r#"{"hsm":{"init":{"mode":"dev"}}}"#);
+        }
+        plant_legacy_ed25519(&mut flash, None);
+        let mut h = Hsm::boot(MockEntropy::new(2), MockClock::new(), &mut flash);
+        call(&mut h, r#"{"hsm":{"setTime":{"unixSeconds":1700000000}}}"#);
+        let s = call(&mut h, r#"{"hsm":{"status":{}}}"#);
+        assert_eq!(s["hsm"]["status"]["state"], "devReady");
+        assert_eq!(s["hsm"]["status"]["keyType"], "ssh-ed25519");
+        assert_eq!(s["hsm"]["status"]["unlocked"], true);
+        assert_signer_refuses_legacy(&mut h);
+        let r = call(&mut h, r#"{"hsm":{"generateKey":{"force":true}}}"#);
+        let ca_pub = ca_pub_from_line(r["hsm"]["generateKey"]["publicKey"].as_str().unwrap());
+        let signed = call(&mut h, &sign_request("1h"));
+        verify_and_decode(
+            signed["signSshKey"]["signed_key"].as_str().unwrap(),
+            &ca_pub,
+        );
+    }
+
+    /// A key record whose secret does not produce its stored public key is
+    /// never loaded: the device refuses to unlock rather than sign with a key
+    /// other than the one it advertises.
+    #[test]
+    fn unlock_refuses_a_record_whose_public_key_does_not_match() {
+        let mut flash = MockFlash::new();
+        {
+            let mut h = Hsm::boot(MockEntropy::new(1), MockClock::new(), &mut flash);
+            call(
+                &mut h,
+                r#"{"hsm":{"init":{"mode":"prod","pin":"hunter2"}}}"#,
+            );
+        }
+        let mut blob = stored_blob(&mut flash);
+        let otp = flash.device_secret().unwrap();
+        let kek = pin_kek(b"hunter2", &blob.salt, &DEFAULT_ARGON, &otp).unwrap();
+        let secret = unwrap_secret(&kek, &blob).unwrap();
+        blob.pubkey = CaKey::from_secret(&[7u8; 48])
+            .unwrap()
+            .public_bytes()
+            .to_vec();
+        let forged = wrap_secret(
+            &kek,
+            KeyAlg::P384,
+            WrapType::PinKek,
+            &secret,
+            &blob.pubkey,
+            &blob.salt,
+            &[9; 12],
+        );
+        storage::KEY.write(&mut flash, &forged.to_bytes()).unwrap();
+        let mut h = Hsm::boot(MockEntropy::new(2), MockClock::new(), &mut flash);
+        let u = call(&mut h, r#"{"hsm":{"unlock":{"pin":"hunter2"}}}"#);
+        assert_eq!(u["hsm"]["error"]["code"], "ERR_INTERNAL", "{u}");
+        assert_eq!(h.state(), DeviceState::ProdLocked);
+    }
+
+    const STATUS: &str = r#"{"hsm":{"status":{}}}"#;
+
+    #[test]
+    fn new_keys_are_p384_records() {
+        let mut flash = MockFlash::new();
+        {
+            let mut h = Hsm::boot(MockEntropy::new(1), MockClock::new(), &mut flash);
+            call(&mut h, r#"{"hsm":{"init":{"mode":"dev"}}}"#);
+            let line = call(&mut h, r#"{"hsm":{"generateKey":{}}}"#)["hsm"]["generateKey"]
+                ["publicKey"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            assert!(line.starts_with("ecdsa-sha2-nistp384 "), "{line}");
+            assert!(line.ends_with(" picosignet-ca"), "{line}");
+            let s = call(&mut h, STATUS);
+            assert_eq!(s["hsm"]["status"]["keyType"], "ecdsa-sha2-nistp384");
+        }
+        let kb = stored_blob(&mut flash);
+        assert_eq!((kb.alg, kb.wrap_type), (KeyAlg::P384, WrapType::DevKek));
+        assert_eq!(kb.to_bytes()[0], 5);
+
+        let mut flash = MockFlash::new();
+        {
+            let mut h = Hsm::boot(MockEntropy::new(1), MockClock::new(), &mut flash);
+            call(
+                &mut h,
+                r#"{"hsm":{"init":{"mode":"prod","pin":"password1"}}}"#,
+            );
+        }
+        let kb = stored_blob(&mut flash);
+        assert_eq!((kb.alg, kb.wrap_type), (KeyAlg::P384, WrapType::PinKek));
+        assert_eq!(kb.to_bytes()[0], 6);
+    }
+
+    #[test]
+    fn status_omits_key_type_without_a_key() {
+        let mut h = boot();
+        let s = call(&mut h, STATUS);
+        assert!(s["hsm"]["status"].get("keyType").is_none(), "{s}");
+        call(&mut h, r#"{"hsm":{"init":{"mode":"dev"}}}"#);
+        let s = call(&mut h, STATUS);
+        assert!(s["hsm"]["status"].get("keyType").is_none(), "{s}");
+    }
+
+    #[test]
+    fn a_p384_record_whose_secret_does_not_match_its_public_key_never_loads() {
+        // Only a firmware bug could write one (the AEAD authenticates the
+        // record), but the key must not be used if it happens.
+        let mut flash = MockFlash::new();
+        {
+            let mut h = Hsm::boot(MockEntropy::new(1), MockClock::new(), &mut flash);
+            call(&mut h, r#"{"hsm":{"init":{"mode":"dev"}}}"#);
+        }
+        let secret = flash.device_secret().unwrap();
+        let wrong_pub = CaKey::from_secret(&[8; 48]).unwrap().public_bytes();
+        let blob = wrap_secret(
+            &dev_kek(&secret),
+            KeyAlg::P384,
+            WrapType::DevKek,
+            &[7; 48],
+            &wrong_pub,
+            &[0; 16],
+            &[0; 12],
+        );
+        storage::KEY.write(&mut flash, &blob.to_bytes()).unwrap();
+        let mut h = Hsm::boot(MockEntropy::new(2), MockClock::new(), &mut flash);
+        let s = call(&mut h, STATUS);
+        assert_eq!(s["hsm"]["status"]["keyPresent"], true);
+        assert_eq!(s["hsm"]["status"]["unlocked"], false);
+        call(&mut h, r#"{"hsm":{"setTime":{"unixSeconds":1700000000}}}"#);
+        assert!(call(&mut h, &sign_request("1h"))
+            .get("signSshKey")
+            .is_none());
     }
 }

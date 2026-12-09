@@ -1,5 +1,5 @@
-//! Key-wrapping: derive a key-encryption key (KEK) and AEAD-wrap the 32-byte CA
-//! seed for storage. Both KEKs are bound to the per-device secret locked in
+//! Key-wrapping: derive a key-encryption key (KEK) and AEAD-wrap the CA
+//! secret for storage. Both KEKs are bound to the per-device secret locked in
 //! on-die OTP ([`crate::hal::FlashStore::device_secret`]), so a dump of the
 //! external QSPI flash alone can never unwrap the CA key.
 //!
@@ -26,7 +26,7 @@ use hkdf::Hkdf;
 use sha2::Sha256;
 use zeroize::Zeroizing;
 
-use crate::storage::{Argon2Params, KeyBlob, WrapType};
+use crate::storage::{Argon2Params, KeyAlg, KeyBlob, WrapType};
 
 /// Errors from wrapping/unwrapping.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,55 +80,68 @@ pub fn pin_kek(
     Ok(out)
 }
 
-/// AAD that binds a wrapped blob to its wrap type and public key.
-fn aad(wrap_type: WrapType, pubkey: &[u8; 32]) -> [u8; 33] {
-    let mut a = [0u8; 33];
-    a[0] = wrap_type as u8;
-    a[1..].copy_from_slice(pubkey);
+/// AAD that binds a wrapped blob to its algorithm, wrap type and public key:
+/// the record's first byte followed by the public key. For an Ed25519 record
+/// this is the same 33 bytes earlier firmware used, so existing blobs unwrap.
+fn aad(blob: &KeyBlob) -> Vec<u8> {
+    let mut a = Vec::with_capacity(1 + blob.pubkey.len());
+    a.push(blob.record_tag());
+    a.extend_from_slice(&blob.pubkey);
     a
 }
 
-/// Wrap `seed` under `kek`, producing a [`KeyBlob`]. `nonce` must be unique per
-/// (key, message) — the caller supplies a fresh random nonce from the DRBG.
-/// `salt` is the Argon2 salt that derived `kek`; it is stored in the blob so the
-/// seed and its salt persist as one atomic record. The dev KEK takes no salt, so
-/// for dev wraps the caller passes random filler that nothing reads.
-pub fn wrap_seed(
+/// Wrap a CA `secret` of algorithm `alg` under `kek`, producing a [`KeyBlob`].
+/// `nonce` must be unique per (key, message) — the caller supplies a fresh
+/// random nonce from the DRBG. `salt` is the Argon2 salt that derived `kek`; it
+/// is stored in the blob so the secret and its salt persist as one atomic
+/// record. The dev KEK takes no salt, so for dev wraps the caller passes random
+/// filler that nothing reads.
+///
+/// # Panics
+/// If `secret` or `pubkey` is not the length `alg` requires: a caller bug that
+/// must not produce a record no firmware could parse.
+pub fn wrap_secret(
     kek: &[u8; 32],
-    seed: &[u8; 32],
-    pubkey: &[u8; 32],
+    alg: KeyAlg,
     wrap_type: WrapType,
+    secret: &[u8],
+    pubkey: &[u8],
     salt: &[u8; 16],
     nonce: &[u8; 12],
 ) -> KeyBlob {
+    assert_eq!(secret.len(), alg.secret_len(), "CA secret length");
+    assert_eq!(pubkey.len(), alg.public_len(), "CA public key length");
+    let mut blob = KeyBlob {
+        alg,
+        wrap_type,
+        aead_nonce: *nonce,
+        pubkey: pubkey.to_vec(),
+        ciphertext: secret.to_vec(),
+        tag: [0; 16],
+        salt: *salt,
+    };
     let cipher = ChaCha20Poly1305::new(kek.into());
-    let mut buf = *seed;
     let tag = cipher
         .encrypt_inout_detached(
             nonce.into(),
-            &aad(wrap_type, pubkey),
-            buf.as_mut_slice().into(),
+            &aad(&blob),
+            blob.ciphertext.as_mut_slice().into(),
         )
         .expect("chacha20poly1305 encryption is infallible for in-RAM buffers");
-    KeyBlob {
-        wrap_type,
-        aead_nonce: *nonce,
-        pubkey: *pubkey,
-        ciphertext: buf,
-        tag: tag.into(),
-        salt: *salt,
-    }
+    blob.tag = tag.into();
+    blob
 }
 
-/// Unwrap the seed in `blob` using `kek`. Returns [`WrapError::Auth`] if the tag
-/// does not verify — i.e. the wrong PIN, a tampered blob, or a wrong wrap type.
-pub fn unwrap_seed(kek: &[u8; 32], blob: &KeyBlob) -> Result<Zeroizing<[u8; 32]>, WrapError> {
+/// Unwrap the secret in `blob` using `kek`; it is `blob.alg.secret_len()`
+/// bytes. Returns [`WrapError::Auth`] if the tag does not verify — i.e. the
+/// wrong PIN, a tampered blob, or a wrong algorithm or wrap type.
+pub fn unwrap_secret(kek: &[u8; 32], blob: &KeyBlob) -> Result<Zeroizing<Vec<u8>>, WrapError> {
     let cipher = ChaCha20Poly1305::new(kek.into());
-    let mut buf = Zeroizing::new(blob.ciphertext);
+    let mut buf = Zeroizing::new(blob.ciphertext.clone());
     cipher
         .decrypt_inout_detached(
             (&blob.aead_nonce).into(),
-            &aad(blob.wrap_type, &blob.pubkey),
+            &aad(blob),
             buf.as_mut_slice().into(),
             (&blob.tag).into(),
         )
@@ -141,6 +154,89 @@ mod tests {
     use super::*;
 
     const SECRET: [u8; 32] = [0x5A; 32];
+
+    /// An Ed25519 (32-byte seed) wrap, the shape these tests were written for.
+    fn wrap_seed(
+        kek: &[u8; 32],
+        seed: &[u8; 32],
+        pubkey: &[u8; 32],
+        wrap_type: WrapType,
+        salt: &[u8; 16],
+        nonce: &[u8; 12],
+    ) -> KeyBlob {
+        wrap_secret(kek, KeyAlg::Ed25519, wrap_type, seed, pubkey, salt, nonce)
+    }
+
+    fn unwrap_seed(kek: &[u8; 32], blob: &KeyBlob) -> Result<Zeroizing<Vec<u8>>, WrapError> {
+        unwrap_secret(kek, blob)
+    }
+
+    #[test]
+    fn ed25519_aad_keeps_the_v2_layout() {
+        // Existing Ed25519 records were authenticated over `wrap_type || pubkey`
+        // with wrap types 3 (dev) and 4 (prod); the new tag byte must match.
+        let dev = wrap_seed(
+            &[1; 32],
+            &[2; 32],
+            &[3; 32],
+            WrapType::DevKek,
+            &[0; 16],
+            &[0; 12],
+        );
+        let prod = wrap_seed(
+            &[1; 32],
+            &[2; 32],
+            &[3; 32],
+            WrapType::PinKek,
+            &[0; 16],
+            &[0; 12],
+        );
+        let mut want = vec![3u8];
+        want.extend_from_slice(&[3; 32]);
+        assert_eq!(aad(&dev), want);
+        want[0] = 4;
+        assert_eq!(aad(&prod), want);
+    }
+
+    #[test]
+    fn p384_roundtrip_and_algorithm_binding() {
+        let kek = dev_kek(&[0xA5; 32]);
+        let secret = [0x11u8; 48];
+        let pubkey = [0x04u8; 97];
+        let blob = wrap_secret(
+            &kek,
+            KeyAlg::P384,
+            WrapType::PinKek,
+            &secret,
+            &pubkey,
+            &[6; 16],
+            &[7; 12],
+        );
+        assert_eq!(*unwrap_secret(&kek, &blob).unwrap(), secret);
+        // The same bytes presented as the dev wrap fail: the tag byte is in
+        // the AAD.
+        let mut dev = blob.clone();
+        dev.wrap_type = WrapType::DevKek;
+        assert_eq!(unwrap_secret(&kek, &dev), Err(WrapError::Auth));
+        // So does a different public key.
+        let mut other = blob;
+        other.pubkey[1] ^= 1;
+        assert_eq!(unwrap_secret(&kek, &other), Err(WrapError::Auth));
+    }
+
+    #[test]
+    #[should_panic(expected = "CA secret length")]
+    fn wrap_secret_refuses_a_mismatched_secret() {
+        wrap_secret(
+            &[0; 32],
+            KeyAlg::P384,
+            WrapType::DevKek,
+            &[0; 32],
+            &[0; 97],
+            &[0; 16],
+            &[0; 12],
+        );
+    }
 
     fn params() -> Argon2Params {
         Argon2Params {

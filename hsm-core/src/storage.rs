@@ -324,39 +324,106 @@ impl DeviceConfig {
     }
 }
 
-/// How the CA seed in a [`KeyBlob`] is wrapped. Discriminants 1/2 were the v1
-/// wraps without the OTP device-secret binding; they are deliberately rejected
-/// by [`KeyBlob::from_bytes`] so a v1 blob can never be presented to a v2
-/// device.
+/// How the CA secret in a [`KeyBlob`] is wrapped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WrapType {
     /// OTP-secret-derived KEK (dev mode).
-    DevKek = 3,
+    DevKek,
     /// Argon2id(PIN) + OTP-secret KEK (production).
-    PinKek = 4,
+    PinKek,
+}
+
+/// Which CA key algorithm a [`KeyBlob`] holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyAlg {
+    /// Ed25519, the CA key type of earlier firmware. Such a record is still
+    /// read, so an upgraded device can verify its PIN and rotate the key, but
+    /// it is no longer used to sign.
+    Ed25519,
+    /// ECDSA over NIST P-384 with SHA-384 (`ecdsa-sha2-nistp384`).
+    P384,
+}
+
+impl KeyAlg {
+    /// Length of the wrapped secret: an Ed25519 seed or a P-384 scalar.
+    pub const fn secret_len(self) -> usize {
+        match self {
+            KeyAlg::Ed25519 => 32,
+            KeyAlg::P384 => 48,
+        }
+    }
+
+    /// Length of the public key stored in the clear: a raw Ed25519 key, or an
+    /// uncompressed SEC1 P-384 point (`0x04 || X || Y`).
+    pub const fn public_len(self) -> usize {
+        match self {
+            KeyAlg::Ed25519 => 32,
+            KeyAlg::P384 => 97,
+        }
+    }
+}
+
+/// The first byte of a key record, naming both the wrap and the key algorithm.
+/// 1 and 2 were the v1 wraps without the OTP device-secret binding; they are
+/// deliberately rejected so a v1 blob can never be presented to a v2 device.
+/// 3 and 4 are Ed25519 under the v2 wraps (unchanged, so existing records still
+/// parse and authenticate); 5 and 6 are P-384 under the same wraps.
+const fn record_tag(alg: KeyAlg, wrap_type: WrapType) -> u8 {
+    match (alg, wrap_type) {
+        (KeyAlg::Ed25519, WrapType::DevKek) => 3,
+        (KeyAlg::Ed25519, WrapType::PinKek) => 4,
+        (KeyAlg::P384, WrapType::DevKek) => 5,
+        (KeyAlg::P384, WrapType::PinKek) => 6,
+    }
+}
+
+fn parse_record_tag(tag: u8) -> Option<(KeyAlg, WrapType)> {
+    Some(match tag {
+        3 => (KeyAlg::Ed25519, WrapType::DevKek),
+        4 => (KeyAlg::Ed25519, WrapType::PinKek),
+        5 => (KeyAlg::P384, WrapType::DevKek),
+        6 => (KeyAlg::P384, WrapType::PinKek),
+        _ => return None,
+    })
 }
 
 /// The wrapped CA key record (`KEY_A`/`KEY_B` payload). The public key is stored
 /// in the clear so `getPublicKey` works while the device is locked. The Argon2
-/// `salt` is stored here (not in [`DeviceConfig`]) so the wrapped seed and the
+/// `salt` is stored here (not in [`DeviceConfig`]) so the wrapped secret and the
 /// salt that derives its KEK form one atomic record — a PIN rotation rewrites a
-/// single KEY record and can never leave the seed wrapped under a salt that the
-/// active config no longer matches. Dev-mode wraps don't use `salt`; they fill it
-/// with random bytes (blobs written by older firmware hold zeros).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// single KEY record and can never leave the secret wrapped under a salt that
+/// the active config no longer matches. Dev-mode wraps don't use `salt`; they
+/// fill it with random bytes (blobs written by older firmware hold zeros).
+///
+/// `pubkey` is `alg.public_len()` bytes and `ciphertext` `alg.secret_len()`
+/// bytes; [`KeyBlob::from_bytes`] and [`crate::wrap::wrap_secret`] are the only
+/// constructors and both enforce it.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyBlob {
+    pub alg: KeyAlg,
     pub wrap_type: WrapType,
     pub aead_nonce: [u8; 12],
-    pub pubkey: [u8; 32],
-    pub ciphertext: [u8; 32],
+    pub pubkey: Vec<u8>,
+    pub ciphertext: Vec<u8>,
     pub tag: [u8; 16],
     pub salt: [u8; 16],
 }
 
 impl KeyBlob {
+    /// The record's first byte; also the first byte of the AEAD's associated
+    /// data, so the tag authenticates the algorithm and wrap type.
+    pub fn record_tag(&self) -> u8 {
+        record_tag(self.alg, self.wrap_type)
+    }
+
+    /// Encoded length of a record holding a key of `alg`.
+    const fn encoded_len(alg: KeyAlg) -> usize {
+        1 + 12 + alg.public_len() + alg.secret_len() + 16 + 16
+    }
+
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut v = Vec::with_capacity(1 + 12 + 32 + 32 + 16 + 16);
-        v.push(self.wrap_type as u8);
+        let mut v = Vec::with_capacity(Self::encoded_len(self.alg));
+        v.push(self.record_tag());
         v.extend_from_slice(&self.aead_nonce);
         v.extend_from_slice(&self.pubkey);
         v.extend_from_slice(&self.ciphertext);
@@ -365,32 +432,26 @@ impl KeyBlob {
         v
     }
 
+    /// Parse a record. The length must be exactly the one the first byte's
+    /// algorithm implies.
     pub fn from_bytes(b: &[u8]) -> Option<KeyBlob> {
-        if b.len() < 109 {
+        let (&first, rest) = b.split_first()?;
+        let (alg, wrap_type) = parse_record_tag(first)?;
+        if b.len() != Self::encoded_len(alg) {
             return None;
         }
-        let wrap_type = match b[0] {
-            3 => WrapType::DevKek,
-            4 => WrapType::PinKek,
-            _ => return None,
-        };
-        let mut aead_nonce = [0u8; 12];
-        aead_nonce.copy_from_slice(&b[1..13]);
-        let mut pubkey = [0u8; 32];
-        pubkey.copy_from_slice(&b[13..45]);
-        let mut ciphertext = [0u8; 32];
-        ciphertext.copy_from_slice(&b[45..77]);
-        let mut tag = [0u8; 16];
-        tag.copy_from_slice(&b[77..93]);
-        let mut salt = [0u8; 16];
-        salt.copy_from_slice(&b[93..109]);
+        let (nonce, rest) = rest.split_at(12);
+        let (pubkey, rest) = rest.split_at(alg.public_len());
+        let (ciphertext, rest) = rest.split_at(alg.secret_len());
+        let (tag, salt) = rest.split_at(16);
         Some(KeyBlob {
+            alg,
             wrap_type,
-            aead_nonce,
-            pubkey,
-            ciphertext,
-            tag,
-            salt,
+            aead_nonce: nonce.try_into().ok()?,
+            pubkey: pubkey.to_vec(),
+            ciphertext: ciphertext.to_vec(),
+            tag: tag.try_into().ok()?,
+            salt: salt.try_into().ok()?,
         })
     }
 }
@@ -423,17 +484,63 @@ mod tests {
         assert_eq!(DeviceConfig::from_bytes(&cfg.to_bytes()), Some(cfg));
     }
 
-    #[test]
-    fn keyblob_roundtrip() {
-        let kb = KeyBlob {
-            wrap_type: WrapType::PinKek,
+    fn blob(alg: KeyAlg, wrap_type: WrapType) -> KeyBlob {
+        KeyBlob {
+            alg,
+            wrap_type,
             aead_nonce: [1; 12],
-            pubkey: [2; 32],
-            ciphertext: [3; 32],
+            pubkey: vec![2; alg.public_len()],
+            ciphertext: vec![3; alg.secret_len()],
             tag: [4; 16],
             salt: [5; 16],
-        };
-        assert_eq!(KeyBlob::from_bytes(&kb.to_bytes()), Some(kb));
+        }
+    }
+
+    #[test]
+    fn keyblob_roundtrip() {
+        for alg in [KeyAlg::Ed25519, KeyAlg::P384] {
+            for wrap_type in [WrapType::DevKek, WrapType::PinKek] {
+                let kb = blob(alg, wrap_type);
+                assert_eq!(KeyBlob::from_bytes(&kb.to_bytes()), Some(kb));
+            }
+        }
+    }
+
+    #[test]
+    fn keyblob_reads_the_v2_ed25519_layout_unchanged() {
+        // tag 4 | nonce 12 | pubkey 32 | ciphertext 32 | tag 16 | salt 16, as
+        // firmware before P-384 support wrote it.
+        let mut old = vec![4u8];
+        old.extend_from_slice(&[1; 12]);
+        old.extend_from_slice(&[2; 32]);
+        old.extend_from_slice(&[3; 32]);
+        old.extend_from_slice(&[4; 16]);
+        old.extend_from_slice(&[5; 16]);
+        assert_eq!(old.len(), 109);
+        let kb = KeyBlob::from_bytes(&old).unwrap();
+        assert_eq!(kb, blob(KeyAlg::Ed25519, WrapType::PinKek));
+        assert_eq!(kb.to_bytes(), old);
+    }
+
+    #[test]
+    fn keyblob_rejects_v1_tags_and_wrong_lengths() {
+        let p384 = blob(KeyAlg::P384, WrapType::PinKek).to_bytes();
+        assert_eq!(p384.len(), 190);
+        for bad_tag in [0u8, 1, 2, 7, 0xFF] {
+            let mut b = p384.clone();
+            b[0] = bad_tag;
+            assert_eq!(KeyBlob::from_bytes(&b), None, "tag {bad_tag}");
+        }
+        // A P-384 tag on an Ed25519-sized record, a truncated record and one
+        // with trailing bytes are all rejected.
+        let mut short = blob(KeyAlg::Ed25519, WrapType::PinKek).to_bytes();
+        short[0] = 6;
+        assert_eq!(KeyBlob::from_bytes(&short), None);
+        assert_eq!(KeyBlob::from_bytes(&p384[..189]), None);
+        let mut long = p384.clone();
+        long.push(0);
+        assert_eq!(KeyBlob::from_bytes(&long), None);
+        assert_eq!(KeyBlob::from_bytes(&[]), None);
     }
 
     #[test]

@@ -33,6 +33,24 @@ pub fn put_string(out: &mut Vec<u8>, s: &[u8]) {
     out.extend_from_slice(s);
 }
 
+/// Append a non-negative integer, given as big-endian magnitude bytes, as an
+/// SSH `mpint` (RFC 4251 §5): leading zero bytes dropped, then one `0x00`
+/// prepended if the top bit is set so the value does not read as negative.
+/// Zero is the empty string. OpenSSH rejects any other encoding.
+pub fn put_mpint(out: &mut Vec<u8>, magnitude: &[u8]) {
+    let first = magnitude
+        .iter()
+        .position(|&b| b != 0)
+        .unwrap_or(magnitude.len());
+    let digits = &magnitude[first..];
+    let pad = digits.first().is_some_and(|&b| b & 0x80 != 0);
+    put_u32(out, (digits.len() + usize::from(pad)) as u32);
+    if pad {
+        out.push(0);
+    }
+    out.extend_from_slice(digits);
+}
+
 /// Standard-alphabet base64 with padding (OpenSSH `authorized_keys` encoding).
 pub fn b64_encode(data: &[u8]) -> String {
     B64.encode(data)
@@ -371,6 +389,37 @@ mod tests {
         let mut out = Vec::new();
         put_string(&mut out, b"abc");
         assert_eq!(out, [0, 0, 0, 3, b'a', b'b', b'c']);
+    }
+
+    #[test]
+    fn put_mpint_is_canonical() {
+        let enc = |m: &[u8]| {
+            let mut out = Vec::new();
+            put_mpint(&mut out, m);
+            out
+        };
+        // RFC 4251 §5 examples, plus leading zeros that must be dropped.
+        assert_eq!(enc(&[]), [0, 0, 0, 0]);
+        assert_eq!(enc(&[0, 0]), [0, 0, 0, 0]);
+        assert_eq!(enc(&[0x80]), [0, 0, 0, 2, 0x00, 0x80]);
+        assert_eq!(enc(&[0, 0, 0x7F, 0x01]), [0, 0, 0, 2, 0x7F, 0x01]);
+        assert_eq!(
+            enc(&[0x09, 0xa3, 0x78, 0xf9, 0xb2, 0xe3, 0x32, 0xa7]),
+            [0, 0, 0, 8, 0x09, 0xa3, 0x78, 0xf9, 0xb2, 0xe3, 0x32, 0xa7]
+        );
+        // Every nonzero 48-byte value encodes to something the strict parser
+        // used for RSA moduli accepts, with the same bit length.
+        for m in [[0xFFu8; 48], [0x01; 48], {
+            let mut v = [0u8; 48];
+            v[47] = 0x81;
+            v
+        }] {
+            let out = enc(&m);
+            let body = &out[4..];
+            let lead = m.iter().position(|&b| b != 0).unwrap();
+            let bits = 384 - lead as u32 * 8 - m[lead].leading_zeros();
+            assert_eq!(positive_mpint_bit_len(body), Some(bits));
+        }
     }
 
     #[test]

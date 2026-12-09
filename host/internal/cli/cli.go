@@ -88,7 +88,7 @@ usage: picosignet <command> [flags]
 
   bridge         expose the device over vsock/tcp/unix for ssh-cert-api
   init           initialize the device (dev or prod mode)
-  generate-key   generate the on-device Ed25519 CA key
+  generate-key   generate the on-device ECDSA P-384 CA key
   pubkey         print the CA public key (authorized_keys line)
   unlock         unlock a production-mode device with its PIN
   lock           re-lock a production-mode device
@@ -509,6 +509,9 @@ func cmdStatus(args []string) error {
 	fmt.Printf("state:        %s\n", safeText(s.State))
 	fmt.Printf("mode:         %s\n", safeText(s.Mode))
 	fmt.Printf("key present:  %t\n", s.KeyPresent)
+	if s.KeyType != "" {
+		fmt.Printf("key type:     %s\n", safeText(s.KeyType))
+	}
 	fmt.Printf("unlocked:     %t\n", s.Unlocked)
 	fmt.Printf("clock set:    %t\n", s.ClockSet)
 	if s.RetryRemaining != nil {
@@ -522,8 +525,20 @@ func cmdStatus(args []string) error {
 	if s.GlitchReset {
 		fmt.Printf("WARNING: last reset was a glitch-detector trigger\n")
 	}
+	if s.KeyType == legacyKeyType {
+		fmt.Print(legacyKeyWarning)
+	}
 	return nil
 }
+
+// legacyKeyType is the CA key type of earlier firmware. Current firmware
+// keeps such a key only so it can be rotated, and never signs with it.
+const legacyKeyType = "ssh-ed25519"
+
+const legacyKeyWarning = `WARNING: the CA key is Ed25519, which this firmware no longer signs with.
+         Rotate it to ECDSA P-384: unlock, run 'picosignet generate-key --force',
+         add the new CA line to sshd's TrustedUserCAKeys, then remove the old one.
+`
 
 func cmdSetTime(args []string) error {
 	fs := flag.NewFlagSet("set-time", flag.ContinueOnError)
@@ -695,8 +710,8 @@ func cmdSelfTest(args []string) error {
 	if st == nil {
 		return malformedReply("selfTest")
 	}
-	fmt.Printf("device self-test: ok=%t ed25519=%s sha2=%s aead=%s drbg=%s flash=%s otp=%s\n",
-		st.Ok, safeText(st.Tests.Ed25519Kat), safeText(st.Tests.Sha2Kat), safeText(st.Tests.AeadKat),
+	fmt.Printf("device self-test: ok=%t p384=%s sha2=%s aead=%s drbg=%s flash=%s otp=%s\n",
+		st.Ok, safeText(st.Tests.P384Kat), safeText(st.Tests.Sha2Kat), safeText(st.Tests.AeadKat),
 		safeText(st.Tests.DrbgHealth), safeText(st.Tests.FlashCrc), safeText(st.Tests.OtpSecret))
 	if !st.Ok {
 		return errors.New("on-device self-test failed")

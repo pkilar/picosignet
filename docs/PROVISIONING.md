@@ -242,6 +242,25 @@ certificate is byte-identical to one the enclave would have produced (proven by
   accepts multiple lines), one per device, and keep a spare device provisioned
   and stored securely.
 
+### Rotating an Ed25519 CA key to P-384
+
+Earlier firmware generated an Ed25519 CA key; current firmware generates only
+ECDSA P-384 keys and refuses to sign with an Ed25519 one (see `THREAT_MODEL.md`,
+"Key algorithm"). After flashing, such a device keeps its mode, PIN and key,
+`picosignet status` shows `key type: ssh-ed25519` with a warning, and signing
+fails with a message that names the fix. Rotate it:
+
+```sh
+picosignet unlock --bridge unix:/run/picosignet/mgmt.sock     # prod only
+picosignet generate-key --force --bridge unix:/run/picosignet/mgmt.sock > ca-p384.pub
+```
+
+Add the `ecdsa-sha2-nistp384` line to each server's `TrustedUserCAKeys` file next
+to the old `ssh-ed25519` line, reload sshd, and confirm with
+`picosignet self-test`. Remove the old line once the certificates it signed
+have expired (24 h at most). The rotated key is wrapped under the current PIN;
+nothing else about the device changes.
+
 ## Status LED
 
 The WS2812 on GPIO16 mirrors the device state machine, so the current state is

@@ -15,7 +15,9 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::keys::CaKey;
+use rand_core::TryCryptoRng;
+
+use crate::keys::{public_blob, CaKey, CaPublicKey};
 use crate::sshwire::{b64_encode, put_string, put_u32, put_u64};
 
 /// Certificate type: always a user certificate (`SSH2_CERT_TYPE_USER`).
@@ -64,9 +66,17 @@ fn marshal_tuples(map: &BTreeMap<String, String>, out: &mut Vec<u8>) {
 /// Build a signed certificate and return it as a single-line
 /// `authorized_keys` string: `<cert-algo> <base64>` (no trailing newline,
 /// matching cerberus's `TrimSpace`'d output).
-/// Returns `None` when the signature does not verify under `ca_pub` (see
-/// [`CaKey::signature_blob_checked`]); nothing is released then.
-pub fn build_certificate(p: &CertParams<'_>, ca: &CaKey, ca_pub: &[u8; 32]) -> Option<String> {
+/// `ca_pub` is the CA public key recorded when the key was generated: it is
+/// the certificate's signature key and the key the signature is checked
+/// against. Returns `None` when the signature does not verify under it (see
+/// [`CaKey::signature_blob_checked`]); nothing is released then. `rng` hedges
+/// the ECDSA nonce.
+pub fn build_certificate<R: TryCryptoRng + ?Sized>(
+    p: &CertParams<'_>,
+    ca: &CaKey,
+    ca_pub: &CaPublicKey,
+    rng: &mut R,
+) -> Option<String> {
     let mut blob = Vec::with_capacity(512);
 
     // prefix: string(cert-algo) || string(nonce) || key_body(raw)
@@ -96,11 +106,11 @@ pub fn build_certificate(p: &CertParams<'_>, ca: &CaKey, ca_pub: &[u8; 32]) -> O
 
     put_string(&mut blob, &[]); // reserved (empty string)
 
-    put_string(&mut blob, &ca.public_blob());
+    put_string(&mut blob, &public_blob(ca_pub));
 
     // `blob` is now exactly the bytes Go signs (full Marshal with nil signature
     // minus its trailing 4-byte length). Sign and append the signature blob.
-    let sig_blob = ca.signature_blob_checked(&blob, ca_pub)?;
+    let sig_blob = ca.signature_blob_checked(rng, &blob, ca_pub)?;
     put_string(&mut blob, &sig_blob);
 
     Some(format!("{} {}", p.cert_algo, b64_encode(&blob)))
@@ -109,10 +119,12 @@ pub fn build_certificate(p: &CertParams<'_>, ca: &CaKey, ca_pub: &[u8; 32]) -> O
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::keys::CaKey;
+    use crate::keys::{parse_signature_blob, verify_raw, CaKey};
     use crate::sshwire::{put_string as ps, Reader};
     use alloc::string::ToString;
     use alloc::vec;
+    use rand_chacha::rand_core::SeedableRng;
+    use rand_chacha::ChaCha20Rng;
 
     fn ed25519_key_body() -> Vec<u8> {
         // string(pub32) — the type-specific body for an ed25519 user key.
@@ -123,7 +135,9 @@ mod tests {
 
     #[test]
     fn certificate_structure_roundtrips() {
-        let ca = CaKey::from_seed(&[9u8; 32]);
+        let ca = CaKey::from_secret(&[9u8; 48]).unwrap();
+        let ca_pub = ca.public_bytes();
+        let mut rng = ChaCha20Rng::from_seed([5u8; 32]);
         let key_body = ed25519_key_body();
         let principals = vec!["alice".to_string(), "bob".to_string()];
         let mut exts = BTreeMap::new();
@@ -143,11 +157,11 @@ mod tests {
             critical_options: &crit,
             extensions: &exts,
         };
-        let line = build_certificate(&params, &ca, &ca.public_bytes()).unwrap();
+        let line = build_certificate(&params, &ca, &ca_pub, &mut rng).unwrap();
         // A signature that does not verify under the recorded CA key is
         // withheld.
-        let other = CaKey::from_seed(&[7u8; 32]).public_bytes();
-        assert!(build_certificate(&params, &ca, &other).is_none());
+        let other = CaKey::from_secret(&[7u8; 48]).unwrap().public_bytes();
+        assert!(build_certificate(&params, &ca, &other, &mut rng).is_none());
 
         // Decode and walk the top-level fields to confirm structure.
         let (algo, b64) = line.split_once(' ').unwrap();
@@ -157,10 +171,22 @@ mod tests {
         assert_eq!(r.read_string().unwrap(), algo.as_bytes()); // cert algo
         assert_eq!(r.read_string().unwrap().len(), 32); // nonce
         assert_eq!(r.read_string().unwrap(), &[0x11u8; 32]); // ed25519 pubkey
-                                                             // serial(8) + type(4)
-                                                             // The remaining structural correctness (serial, type, principals,
-                                                             // options, signature) is asserted byte-for-byte against x/crypto/ssh in
-                                                             // tests/differential.
+        r.skip(8 + 4).unwrap(); // serial, type
+        assert_eq!(r.read_string().unwrap(), b"test-key");
+        r.read_string().unwrap(); // principals
+        r.skip(8 + 8).unwrap(); // valid after, valid before
+        for _ in 0..3 {
+            r.read_string().unwrap(); // critical options, extensions, reserved
+        }
+        // The signature key is the recorded CA key, and the trailing signature
+        // verifies under it over everything up to and including that key.
+        assert_eq!(r.read_string().unwrap(), crate::keys::public_blob(&ca_pub));
+        let tbs_end = r.position();
+        let rs = parse_signature_blob(r.read_string().unwrap());
+        assert!(r.is_empty());
+        assert!(verify_raw(&ca_pub, &raw[..tbs_end], &rs));
+        // The remaining structural correctness (principals, options) is
+        // asserted byte-for-byte against x/crypto/ssh in tests/differential.
     }
 
     #[test]
