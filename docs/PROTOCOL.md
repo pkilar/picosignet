@@ -130,7 +130,7 @@ Error object: `{"code":"ERR_*","message":"…","remainingAttempts":N,"backoffMs"
 | addEntropy       | `{"hsm":{"addEntropy":{"hex":"…"}}}` (≤1024 B)                                     | `{"hsm":{"addEntropy":{"ok":true}}}`                                                                                             |
 | selfTest         | `{"hsm":{"selfTest":{}}}`                                                          | per-test pass/fail (below)                                                                                                       |
 | factoryReset     | `{"hsm":{"factoryReset":{"confirm":"ERASE","pin":"…"}}}`                            | `{"hsm":{"factoryReset":{"ok":true}}}`                                                                                           |
-| rebootBootloader | `{"hsm":{"rebootBootloader":{"pin":"…"}}}`                                              | `{"hsm":{"rebootBootloader":{"ok":true}}}`, then the device resets into the USB bootloader (BOOTSEL) ~80 ms later for reflashing |
+| rebootBootloader | `{"hsm":{"rebootBootloader":{"pin":"…"}}}`                                              | `{"hsm":{"rebootBootloader":{"ok":true}}}`, then the device resets into the USB bootloader (BOOTSEL) ~90 ms later for reflashing |
 
 **`factoryReset`/`rebootBootloader` authorization**: free from `uninitialized`
 and `devReady` (nothing to protect yet, and dev mode has no PIN by design).

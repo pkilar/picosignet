@@ -264,11 +264,15 @@ async fn session<'c, 't, 'f, 'l>(
                         Timer::after_millis(80).await;
                         // RP2350 bootrom reboot (datasheet §5.4.8.24):
                         // REBOOT_TYPE_BOOTSEL (0x0002) | NO_RETURN_ON_SUCCESS (0x0100).
-                        // The delay is 0: the Timer above already drained the
-                        // reply, so the ROM's own delay would only add dead time.
-                        // With NO_RETURN_ON_SUCCESS this returns only on failure
+                        // The ROM resets through the watchdog after `delay_ms`,
+                        // so the delay must not be 0: a watchdog loaded with 0
+                        // never fires, and with NO_RETURN_ON_SUCCESS the ROM
+                        // then spins forever with USB still attached (seen on
+                        // hardware). 10 ms is what pico-sdk's
+                        // `rom_reset_usb_boot` passes. With
+                        // NO_RETURN_ON_SUCCESS this returns only on failure
                         // (non-zero bootrom error code).
-                        if embassy_rp::rom_data::reboot(0x0102, 0, 0, 0) != 0 {
+                        if embassy_rp::rom_data::reboot(0x0102, 10, 0, 0) != 0 {
                             // A failed BOOTSEL reboot is deliberately not fatal:
                             // keep serving requests in the current state rather
                             // than resetting or hanging. The host sees the ack
