@@ -77,22 +77,38 @@ the 3840-tick log fills (~2.7 days of uptime).
 
 ### KeyBlob payload
 
-`wrap_type (u8: 3=devKEK, 4=pinKEK) | aead_nonce[12] | pubkey[32] | ciphertext[32]
-| tag[16] | salt[16]`.
+`type (u8) | aead_nonce[12] | pubkey[P] | ciphertext[S] | aead_tag[16] | salt[16]`,
+where `type` names both the key algorithm and the wrap:
+
+| Type | Key | Wrap | `pubkey` (P) | `ciphertext` (S) | Record |
+| --- | --- | --- | --- | --- | --- |
+| 5 | ECDSA P-384 | dev KEK | 97: uncompressed SEC1 point `04 ‖ X ‖ Y` | 48: private scalar | 190 B |
+| 6 | ECDSA P-384 | PIN KEK | 97 | 48 | 190 B |
+| 3 | Ed25519 (earlier firmware) | dev KEK | 32 | 32: seed | 109 B |
+| 4 | Ed25519 (earlier firmware) | PIN KEK | 32 | 32 | 109 B |
+
+The parser requires the exact length the type implies. Current firmware writes
+only types 5 and 6. It still reads an Ed25519 record (3 or 4) byte for byte as
+earlier firmware wrote it, so an upgraded device can verify its PIN, change it
+and rotate the key, but it never signs with an Ed25519 key (see
+[PROTOCOL.md](PROTOCOL.md), `ERR_LEGACY_KEY`).
 
 - `pubkey` is stored **in the clear** so `getPublicKey` works while locked.
-- `ciphertext` is the 32-byte Ed25519 seed, AEAD-sealed with ChaCha20-Poly1305.
+- `ciphertext` is the CA secret, AEAD-sealed with ChaCha20-Poly1305. On unlock
+  the device checks that the secret produces `pubkey` and refuses the key if
+  not.
 - `salt` is the Argon2 salt that derives the prod KEK. Dev wraps don't use it
   and fill it with random bytes (blobs written by older firmware hold zeros). It
   lives **in the key record, not the config**, so a PIN rotation rewrites a
-  single atomic record: the wrapped seed and the salt needed to unwrap it can
+  single atomic record: the wrapped secret and the salt needed to unwrap it can
   never be torn apart across a power loss (which previously could strand the CA
   key under a salt the active config no longer held).
-- AEAD AAD = `wrap_type ‖ pubkey`, so a blob cannot be presented under a
-  different wrap type or paired with a different public key. A tampered `salt`
-  simply yields the wrong KEK, so the tag check fails.
-- Wrap types 1/2 were the earlier v1 wraps without the OTP binding; the
-  parser rejects them.
+- AEAD AAD = `type ‖ pubkey`, so a blob cannot be presented under a different
+  algorithm or wrap type, or paired with a different public key. For an
+  Ed25519 record this is the same AAD earlier firmware used. A tampered `salt`
+  simply yields the wrong KEK, so the AEAD tag check fails.
+- Types 1/2 were the earlier v1 wraps without the OTP binding; the parser
+  rejects them.
 
 ## OTP allocation (on-die, 64 pages × 64 ECC rows × 16 data bits)
 

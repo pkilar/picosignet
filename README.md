@@ -10,8 +10,8 @@
 
 An RP2350-based USB security key that acts as an SSH certificate-signing HSM,
 **drop-in wire-compatible** with the cerberus `ssh-cert-signer` (an AWS Nitro
-Enclave service). The Ed25519 CA private key is generated **on the device** and
-never leaves it — only the CA public key is exportable. The device answers the
+Enclave service). The ECDSA P-384 CA private key is generated **on the device**
+and never leaves it — only the CA public key is exportable. The device answers the
 exact same newline-delimited-JSON protocol cerberus `ssh-cert-api` already
 speaks, so it is a hardware replacement for the enclave signer.
 
@@ -136,6 +136,13 @@ it on the signer side, so the variant is additive and safe. The differential
 suite proves every issued certificate is byte-identical to one
 `golang.org/x/crypto/ssh` would marshal. See [`docs/PROTOCOL.md`](docs/PROTOCOL.md)
 for the full wire spec and the handful of documented divergences.
+
+The CA key is ECDSA P-384 (`ecdsa-sha2-nistp384`), following NSA's December
+2026 advisory that moves roots of trust off EdDSA; user keys may still be RSA,
+ECDSA or Ed25519. A device provisioned by earlier firmware has an Ed25519 CA
+key, which this firmware keeps but never signs with: `picosignet status` warns,
+and [`docs/PROVISIONING.md`](docs/PROVISIONING.md#rotating-an-ed25519-ca-key-to-p-384)
+gives the rotation steps.
 
 ## License
 

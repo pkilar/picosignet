@@ -36,7 +36,7 @@
   <text x="106" y="80" fill="#cdd2f7" font-size="18">RP2350 USB HSM — an on-device SSH certificate-signing CA you hold in your hand</text>
   <g font-size="13" fill="#ffffff" text-anchor="middle">
     <rect x="930" y="30" width="74" height="26" rx="13" fill="#ffffff" fill-opacity="0.16"/><text x="967" y="48">RP2350</text>
-    <rect x="1010" y="30" width="78" height="26" rx="13" fill="#ffffff" fill-opacity="0.16"/><text x="1049" y="48">Ed25519</text>
+    <rect x="1010" y="30" width="78" height="26" rx="13" fill="#ffffff" fill-opacity="0.16"/><text x="1049" y="48">P-384</text>
     <rect x="1094" y="30" width="78" height="26" rx="13" fill="#ffffff" fill-opacity="0.16"/><text x="1133" y="48">USB-HSM</text>
   </g>
 
@@ -80,7 +80,7 @@
     <path d="M-9 -14 v-6 a9 9 0 0 1 18 0 v6" fill="none" stroke="#d4a017" stroke-width="4"/>
     <circle cy="-2" r="4" fill="#fbf3df"/>
   </g>
-  <text x="662" y="244" fill="#7a5b12" font-size="18" font-weight="700">CA Ed25519 private key</text>
+  <text x="662" y="244" fill="#7a5b12" font-size="18" font-weight="700">CA P-384 private key</text>
   <text x="662" y="268" fill="#9a7b34" font-size="13.5">generated on-device from the hardware TRNG —</text>
   <text x="662" y="286" fill="#9a7b34" font-size="13.5">never exported; only the CA public key leaves.</text>
 

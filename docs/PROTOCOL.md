@@ -50,7 +50,14 @@ request, `ValidAfter` = now − 300 s, `ValidBefore` = now + validity rounded up
 whole seconds (so `500ms` gives 1 s, not a certificate that is already expired;
 cerberus truncates), `Extensions`
 = `permissions ∪ custom_attributes` (key collision rejected), `CriticalOptions`
-from the request. Signed with the device's Ed25519 CA key.
+from the request. Signed with the device's ECDSA P-384 CA key
+(`ecdsa-sha2-nistp384`, SHA-384). The ECDSA nonce is hedged: RFC 6979's
+deterministic nonce with 48 fresh DRBG bytes mixed in, so two signatures of the
+same data differ. Every signature is verified against the stored CA public key
+before it is released; one that does not verify is withheld with
+`{"error":"internal error: certificate signature failed its self-check"}`.
+User keys of every type listed below are still accepted; only the CA key type
+changed.
 
 **Validation** runs in cerberus's order and reproduces its error strings:
 field-presence → `time.ParseDuration` → principals → permissions∩custom_attrs →
@@ -68,7 +75,9 @@ device as unhealthy).
 
 `{"loadKeySigner":{"credentials":{…}}}` → `{"loadKeySigner":{"success":true}}` if
 a signer is available (dev, or prod after unlock), else top-level
-`{"error":"CA signer is not initialized; call LoadKeySigner first"}`. **The AWS
+`{"error":"CA signer is not initialized; call LoadKeySigner first"}`. A device
+whose CA key is still Ed25519 (see [Ed25519 CA keys](#ed25519-ca-keys-from-earlier-firmware))
+answers `loadKeySigner` and `signSshKey` with the rotation message instead. **The AWS
 credentials are ignored** — the device has no KMS dependency.
 
 ### `getEnclaveMetrics`
@@ -111,7 +120,7 @@ Error object: `{"code":"ERR_*","message":"…","remainingAttempts":N,"backoffMs"
 | ---------------- | ---------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
 | init (dev)       | `{"hsm":{"init":{"mode":"dev"}}}`                                                  | `{"hsm":{"init":{"ok":true,"mode":"dev"}}}`                                                                                      |
 | init (prod)      | `{"hsm":{"init":{"mode":"prod","pin":"…","maxRetries":10,"wipeOnLockout":false}}}` | `{"hsm":{"init":{"ok":true,"mode":"prod"}}}`                                                                                     |
-| generateKey      | `{"hsm":{"generateKey":{"force":false}}}`                                          | `{"hsm":{"generateKey":{"ok":true,"publicKey":"ssh-ed25519 AAAA… picosignet-ca"}}}`                                              |
+| generateKey      | `{"hsm":{"generateKey":{"force":false}}}`                                          | `{"hsm":{"generateKey":{"ok":true,"publicKey":"ecdsa-sha2-nistp384 AAAA… picosignet-ca"}}}`                                      |
 | getPublicKey     | `{"hsm":{"getPublicKey":{}}}`                                                      | `{"hsm":{"getPublicKey":{"publicKey":"…"}}}`                                                                                     |
 | unlock           | `{"hsm":{"unlock":{"pin":"…"}}}`                                                   | `{"hsm":{"unlock":{"ok":true}}}`                                                                                                 |
 | lock             | `{"hsm":{"lock":{}}}`                                                              | `{"hsm":{"lock":{"ok":true}}}`                                                                                                   |
@@ -146,7 +155,9 @@ count has reached `maxRetries`.
 Legacy wire requests containing `force:true` have no authorization effect.
 
 `status` payload: `state` (`uninitialized`/`devReady`/`prodLocked`/`prodReady`/
-`lockedOut`/`storageFault`), `mode`, `keyPresent`, `unlocked`, `clockSet`, `unixSeconds`,
+`lockedOut`/`storageFault`), `mode`, `keyPresent`, `keyType` (with a key:
+`ecdsa-sha2-nistp384`, or `ssh-ed25519` for a key that must be rotated),
+`unlocked`, `clockSet`, `unixSeconds`,
 `uptimeMs`, `retryRemaining` (prod), `fwVersion`, `serial` (chip id hex, from
 OTP; also the USB serial number), `heapFreeBytes`, plus the security posture: `otpSecret` (per-device
 wrapping secret present and loaded; false for a boot whose OTP read failed), `glitchArmed` (voltage-glitch detectors
@@ -156,9 +167,11 @@ deliberately conservative reading; unreadable rows count as unset), `glitchReset
 (the last chip reset was a glitch-detector trigger). The simulator reports
 `otpSecret:true` (mock secret) and the other three false.
 
-`selfTest` payload: `{"ok":bool,"tests":{"ed25519Kat","sha2Kat","aeadKat",
+`selfTest` payload: `{"ok":bool,"tests":{"p384Kat","sha2Kat","aeadKat",
 "drbgHealth","flashCrc","otpSecret"}}` each `"pass"`/`"fail"`; `ok` is true only
-when all six pass. `drbgHealth` draws a fresh sample from the TRNG through the
+when all six pass. `p384Kat` checks the deterministic ECDSA P-384/SHA-384
+signature of RFC 6979 A.2.6 ("sample") byte for byte and verifies it under the
+public key the device derives from the published private key. `drbgHealth` draws a fresh sample from the TRNG through the
 startup health tests and reseeds the DRBG with it. `flashCrc` checks every copy
 of the config, key and time-floor records (each must pass its CRC or be fully
 erased) and that the PIN-attempt log decodes, so it also fails after a torn
@@ -190,10 +203,33 @@ write that left one copy damaged while the other still serves reads.
 - **prod init generates the key** (it has the PIN); `generateKey` in dev creates
   the key, and in prod (unlocked) rotates it with `force`.
 
+### Ed25519 CA keys from earlier firmware
+
+Earlier firmware generated an Ed25519 CA key. NSA's December 2026 advisory
+(see [THREAT_MODEL.md](THREAT_MODEL.md)) moves roots of trust off EdDSA to
+P-384, so this firmware generates only P-384 keys and never signs with an
+Ed25519 one. A device upgraded with an Ed25519 key keeps its key record, mode
+and PIN:
+
+- `status` reports `keyType:"ssh-ed25519"`.
+- `unlock` and `changePin` work as before; `changePin` keeps the key Ed25519.
+- `signSshKey` and `loadKeySigner` return the top-level error
+  `{"error":"the CA key is Ed25519, which this firmware no longer signs with; unlock and rotate it with hsm.generateKey (force: true), then trust the new CA public key"}`,
+  and `ping` reports `signerLoaded:false`.
+- `getPublicKey` returns `ERR_LEGACY_KEY` with the same message, so nothing
+  hands out the old CA key for a new `TrustedUserCAKeys` entry.
+- `generateKey` with `force:true` (dev, or prod after `unlock`) replaces it with
+  a P-384 key wrapped under the current PIN.
+
+To migrate: flash the firmware, `unlock`, run `generateKey` with `force:true`,
+add the returned `ecdsa-sha2-nistp384` line to sshd's `TrustedUserCAKeys`, and
+remove the old `ssh-ed25519` CA line once certificates it signed have expired
+(24 h at most).
+
 ### Error codes
 
 `ERR_BAD_REQUEST`, `ERR_ALREADY_INIT`, `ERR_NOT_INIT`, `ERR_NO_KEY`,
-`ERR_KEY_EXISTS`, `ERR_LOCKED`, `ERR_BAD_PIN`, `ERR_LOCKED_OUT`,
+`ERR_KEY_EXISTS`, `ERR_LEGACY_KEY`, `ERR_LOCKED`, `ERR_BAD_PIN`, `ERR_LOCKED_OUT`,
 `ERR_BAD_MODE`, `ERR_ENTROPY`, `ERR_FLASH`, `ERR_BUSY`, `ERR_INTERNAL`.
 
 ## Status LED

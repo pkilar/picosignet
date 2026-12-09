@@ -8,9 +8,32 @@ protect against.
 
 ## Asset
 
-The Ed25519 CA private key (a 32-byte seed). It is generated on-device and only
-ever exists off-device as ciphertext. Compromise of this key lets an attacker
-mint SSH user certificates trusted by every server that trusts the CA.
+The ECDSA P-384 CA private key (a 48-byte scalar). It is generated on-device and
+only ever exists off-device as ciphertext. Compromise of this key lets an
+attacker mint SSH user certificates trusted by every server that trusts the CA.
+
+### Key algorithm
+
+The CA key is ECDSA over NIST P-384 with SHA-384 (`ecdsa-sha2-nistp384`).
+Earlier firmware used Ed25519. NSA's December 2026 cybersecurity advisory
+"Immediate Actions to Push Toward Post-Quantum" flags EdDSA and every elliptic
+curve other than P-384 and P-521, and names RSA-3072 or P-384 as the base for
+roots of trust in the meantime; an SSH CA is such a root. P-384 with SHA-384 is
+also the CNSA 1.0 signature suite, and OpenSSH and `golang.org/x/crypto/ssh`
+verify `ecdsa-sha2-nistp384` certificates. Neither curve resists a large
+quantum computer: the advisory's end state is ML-DSA-87 (CNSA 2.0), which this
+firmware does not implement.
+
+ECDSA, unlike Ed25519, needs a fresh secret nonce for every signature, and a
+repeated or biased nonce gives away the key. The firmware derives it the RFC
+6979 way from the key and the message, with 48 bytes of DRBG output mixed in:
+a failed DRBG still yields a sound nonce, and two signatures of the same data
+use different nonces.
+
+A key record written by earlier firmware still loads, so an upgraded device can
+verify its PIN and rotate to P-384, but the firmware never signs with an
+Ed25519 key or serves its public key (`PROTOCOL.md`, "Ed25519 CA keys from
+earlier firmware").
 
 ## Security architecture in one paragraph
 
@@ -20,7 +43,7 @@ secure firmware may read it, the bootloader/picotool may not, and nobody can
 ever write it again. At every boot the firmware copies it to RAM and SW-locks
 the page until the next reset. Both wrapping keys are bound to it — dev:
 `HKDF(OTP secret)`; prod: `HKDF(salt = OTP secret, ikm = Argon2id(PIN))` — so
-the AEAD-sealed seed stored in external QSPI flash is cryptographically tied to
+the AEAD-sealed key stored in external QSPI flash is cryptographically tied to
 this physical chip. Production devices additionally burn `SECURE_BOOT_ENABLE`
 so only firmware signed with the project boot key ever runs (see
 `PROVISIONING.md`), and the voltage-glitch detectors are armed at every boot
@@ -74,9 +97,10 @@ so only firmware signed with the project boot key ever runs (see
   switched-core power domain with no software in the loop. `status` reports
   `glitchArmed` and whether the last reset was a glitch trigger. Production
   provisioning can force-arm them from boot ROM (`CRIT1.GLITCH_DETECTOR_*`).
-- **Blob/config tampering & swapping.** The AEAD AAD binds the wrapped seed to
-  its wrap type and public key. A/B records are CRC-protected with sequence
-  numbers. Legacy v1 key blobs (the earlier wrap format without the OTP
+- **Blob/config tampering & swapping.** The AEAD AAD binds the wrapped key to
+  its algorithm, wrap type and public key, and on unlock the key must produce
+  the stored public key or the device refuses it. A/B records are CRC-protected
+  with sequence numbers. Legacy v1 key blobs (the earlier wrap format without the OTP
   binding) are rejected outright.
 - **Entropy failure at key generation.** Raw TRNG output (hardware
   post-processing bypassed on purpose) is health-checked (repetition-count +
@@ -102,10 +126,12 @@ so only firmware signed with the project boot key ever runs (see
   detectors raise the cost of the voltage-glitch class; they do not stop a lab
   with a decapping bench. This is a hobby-grade die, not a certified secure
   element — treat the OTP binding as a strong deterrent, not an absolute. A
-  glitch during signing is a separate risk: one faulted Ed25519 signature can
+  glitch during signing is a separate risk: one faulted ECDSA signature can
   give away the CA key. Each certificate signature is therefore verified
   against the CA public key recorded at key generation before it leaves the
-  device, and a signature that fails is withheld.
+  device, and a signature that fails is withheld. Hedged nonces also mean the
+  device never signs the same data twice with one nonce, which the attacks that
+  compare a correct and a faulted signature of one message rely on.
 - **Host compromise while unlocked.** Once a production device is unlocked, a
   compromised host can request signatures until it is re-locked or unplugged.
   Mitigate with short validity, host-side rate limiting and audit, and locking
@@ -129,7 +155,7 @@ so only firmware signed with the project boot key ever runs (see
   root reaches it. Network clients see device failures only as
   `device unavailable`, without device paths or driver errors.
 - **RAM scraping by code already running on the device.** The OTP secret and
-  (while unlocked) the CA seed live in SRAM. With secure boot burned, "code
+  (while unlocked) the CA private key live in SRAM. With secure boot burned, "code
   already running" means our signed firmware — but a signing-key compromise or
   a firmware bug is still game over. Keep the boot key offline. To keep what
   a later memory disclosure could find small, PINs are wiped from the USB
@@ -141,7 +167,7 @@ so only firmware signed with the project boot key ever runs (see
   only while one process (normally the bridge) keeps the port open, and a
   request half-sent by the previous opener is discarded. On a panic the
   firmware re-applies the OTP page locks and resets the chip, so a
-  production device boots locked instead of halting with the seed in RAM; a
+  production device boots locked instead of halting with the key in RAM; a
   panic during boot therefore shows up as a reset loop.
 - **PIN-counter rollback by flash chip-off (bounded).** The retry counter
   lives in external flash; an attacker who desolders and rewrites it can reset
@@ -155,7 +181,7 @@ so only firmware signed with the project boot key ever runs (see
   counter back (above) and nothing more. They cannot lower the Argon2id cost or
   switch a production device to dev mode to skip the PIN: the key blob is
   wrapped under a KEK derived with the stored parameters and the OTP secret,
-  with its wrap type and public key as AEAD associated data, so any such edit
+  with its key type, wrap type and public key as AEAD associated data, so any such edit
   only makes the key fail to unwrap. A MAC would need a key the attacker
   cannot read, which on this hardware is the same OTP secret, and would add
   no protection beyond that.
