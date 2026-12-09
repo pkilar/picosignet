@@ -646,7 +646,7 @@ func cmdRebootBootloader(args []string) error {
 	if _, err := sendHsm(conn, &hsmproto.Request{RebootBootloader: req}, c.timeout); err != nil {
 		return err
 	}
-	fmt.Println("rebooting into BOOTSEL; the device will appear as the RPI-RP2 drive")
+	fmt.Println("rebooting into BOOTSEL; the device will appear as the RP2350 drive")
 	return nil
 }
 
