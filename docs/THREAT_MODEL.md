@@ -41,12 +41,12 @@ so only firmware signed with the project boot key ever runs (see
   at-rest capture.
 - **Stolen production device.** Signing requires the PIN. PIN correctness is
   the AEAD tag check (no faster oracle); each *online* guess costs a full
-  Argon2id pass (m = 256 KiB, t tuned to ≈1 s on-device). `factoryReset` and
-  `rebootBootloader` require the same PIN once a device is
-  `prodLocked`/`prodReady`; forgotten-PIN recovery requires GPIO15 held low
-  during reset. `lockedOut` accepts only that boot-latched physical recovery,
-  never another PIN guess. USB possession alone cannot destroy the CA key or
-  force the device into the USB bootloader.
+  Argon2id pass (m = 256 KiB, t = 23 by default: ≈1 s on-device, fixed at
+  init). `factoryReset` and `rebootBootloader` require the same PIN once a
+  device is `prodLocked`/`prodReady`; forgotten-PIN recovery requires GPIO15
+  held low during reset. `lockedOut` accepts only that boot-latched physical
+  recovery, never another PIN guess. USB possession alone cannot destroy the
+  CA key or force the device into the USB bootloader.
 - **Online PIN brute force.** The retry counter is persisted *before* each
   verification (anti power-glitch), failures back off exponentially
   (`min(250 ms·2^n, 30 s)`), and the device locks out after `maxRetries`

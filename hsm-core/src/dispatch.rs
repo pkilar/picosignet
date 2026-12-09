@@ -33,15 +33,17 @@ use crate::FW_VERSION;
 /// Default Argon2id work factors for production init. `m_cost` is in KiB;
 /// 256 KiB fits the RP2350's 512 KiB SRAM inside the firmware's 384 KiB heap
 /// alongside the JSON buffers — 4x the memory hardness of the earlier 64 KiB
-/// setting. `t_cost` = 14 targets ≈1 s of Argon2 compute per guess on the
-/// 150 MHz Cortex-M33 (estimate; re-tuned against real unlock timings during
-/// HIL bring-up). The value is persisted, so a device's cost is fixed at init
-/// time. Note the offline story no longer rests on Argon2 alone: the KEK is
-/// also bound to the on-die OTP secret (see `crate::wrap`), so an attacker
-/// with only a flash dump has nothing to brute-force against.
+/// setting. `t_cost` = 23 targets ≈1 s of Argon2 compute per guess on the
+/// 150 MHz Cortex-M33: an unlock at the earlier `t_cost` = 14 measured
+/// 0.63 s end to end on an RP2350, about 43 ms per pass with the host round
+/// trip included. The value is persisted, so a device's cost is fixed at
+/// init time and devices initialized before a change keep their own. Note
+/// the offline story no longer rests on Argon2 alone: the KEK is also bound
+/// to the on-die OTP secret (see `crate::wrap`), so an attacker with only a
+/// flash dump has nothing to brute-force against.
 const DEFAULT_ARGON: Argon2Params = Argon2Params {
     m_cost: 256,
-    t_cost: 14,
+    t_cost: 23,
     parallelism: 1,
 };
 
