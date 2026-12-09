@@ -642,11 +642,11 @@ func cmdRebootBootloader(args []string) error {
 		}
 		req.Pin = pin
 	}
-	// The device acks, then resets into BOOTSEL ~80ms later and disconnects.
+	// The device acks, then resets into BOOTSEL ~90ms later and disconnects.
 	if _, err := sendHsm(conn, &hsmproto.Request{RebootBootloader: req}, c.timeout); err != nil {
 		return err
 	}
-	fmt.Println("rebooting into BOOTSEL; the device will appear as the RPI-RP2 drive")
+	fmt.Println("rebooting into BOOTSEL; the device will appear as the RP2350 drive")
 	return nil
 }
 
