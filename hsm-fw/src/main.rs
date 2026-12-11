@@ -36,6 +36,23 @@ fn panic(_info: &core::panic::PanicInfo) -> ! {
     cortex_m::peripheral::SCB::sys_reset()
 }
 
+/// The panic policy has to hold for faults too: without a handler a HardFault
+/// (a bus fault, an escalated usage fault, a stack that ran into `.bss`) lands
+/// in cortex-m-rt's default, which spins forever with the CA key still in
+/// SRAM. Nothing here reads the faulting frame or allocates.
+#[cortex_m_rt::exception]
+unsafe fn HardFault(_frame: &cortex_m_rt::ExceptionFrame) -> ! {
+    otp_secret::lock_slots();
+    cortex_m::peripheral::SCB::sys_reset()
+}
+
+/// Same policy for any exception or interrupt nothing else handles.
+#[cortex_m_rt::exception]
+unsafe fn DefaultHandler(_irqn: i16) -> ! {
+    otp_secret::lock_slots();
+    cortex_m::peripheral::SCB::sys_reset()
+}
+
 /// Global heap backing `alloc` in `hsm-core`. 384 KiB of the RP2350's 512 KiB
 /// main SRAM: the Argon2id working set (m_cost = 256 KiB) lives here, with
 /// headroom for the protocol buffers; the remaining 128 KiB covers stacks,

@@ -165,13 +165,14 @@ so only firmware signed with the project boot key ever runs (see
   re-keyed right after it produces the CA key, so a locked device does not
   still hold that key in its generator state.
 - **Possession of an unlocked/dev device.** Dev mode signs for whoever holds
-  it; that is its purpose. Production mode re-locks on USB reset/suspend and
-  when the host closes the serial port (DTR falling edge), so an unlock lasts
-  only while one process (normally the bridge) keeps the port open, and a
-  request half-sent by the previous opener is discarded. On a panic the
-  firmware re-applies the OTP page locks and resets the chip, so a
-  production device boots locked instead of halting with the key in RAM; a
-  panic during boot therefore shows up as a reset loop.
+  it; that is its purpose. Production mode re-locks on USB reset, suspend and
+  de-configuration, and when the host closes the serial port (DTR falling
+  edge), so an unlock lasts only while one process (normally the bridge) keeps
+  the port open, and a request half-sent by the previous opener is discarded.
+  On a panic or a processor fault the firmware re-applies the OTP page locks
+  and resets the chip, so a production device boots locked instead of halting
+  with the key in RAM; a panic during boot therefore shows up as a reset loop.
+  It also drops the key before rebooting into the USB bootloader.
 - **PIN-counter rollback by flash chip-off (bounded).** The retry counter
   lives in external flash; an attacker who desolders and rewrites it can reset
   the *online* attempt budget — but each attempt still costs a full Argon2id

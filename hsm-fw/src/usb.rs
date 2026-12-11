@@ -38,7 +38,8 @@ bind_interrupts!(struct Irqs {
 
 const PACKET: usize = 64;
 
-/// Set by [`ResetHandler`] on a USB bus reset or suspend. The protocol loop
+/// Set by [`ResetHandler`] on a USB bus reset, suspend, de-configuration or
+/// bus power loss. The protocol loop
 /// polls and clears it, re-locking a production device rather than relying
 /// only on `session()`'s own `Result` return — a suspend need not error a
 /// pending endpoint read the way a physical unplug or bus reset typically
@@ -48,13 +49,28 @@ const PACKET: usize = 64;
 /// a re-lock trigger; this is what actually implements it.
 static RELOCK_REQUESTED: AtomicBool = AtomicBool::new(false);
 
-/// `embassy_usb::Handler` that only observes bus-level reset/suspend events
-/// to flip [`RELOCK_REQUESTED`]. Registered with the `Builder` in [`run`].
+/// `embassy_usb::Handler` that only observes bus-level events that end a
+/// host's use of the device, to flip [`RELOCK_REQUESTED`]. Registered with the
+/// `Builder` in [`run`].
 struct ResetHandler;
 
 impl embassy_usb::Handler for ResetHandler {
     fn reset(&mut self) {
         RELOCK_REQUESTED.store(true, Ordering::Relaxed);
+    }
+    // A host can hand the device to someone else without a bus reset: a VM
+    // detach or a driver unbind sends SET_CONFIGURATION(0), which resets
+    // neither the bus nor the CDC control state (DTR), so the port-close edge
+    // is never seen either.
+    fn configured(&mut self, configured: bool) {
+        if !configured {
+            RELOCK_REQUESTED.store(true, Ordering::Relaxed);
+        }
+    }
+    fn enabled(&mut self, enabled: bool) {
+        if !enabled {
+            RELOCK_REQUESTED.store(true, Ordering::Relaxed);
+        }
     }
     fn suspended(&mut self, suspended: bool) {
         if suspended {
@@ -264,6 +280,11 @@ async fn session<'c, 't, 'f, 'l>(
                     let reboot = hsm.take_reboot_requested();
                     write_framed(tx, &resp).await?;
                     if reboot {
+                        // SRAM survives the ROM reboot, and until PICOBOOT is
+                        // disabled the bootloader will read it out for anyone
+                        // on the bus: drop the live CA key and KEK first.
+                        hsm.relock_on_transport_reset();
+                        led.set_state(hsm.state()).await;
                         // Let the ack drain to the host, then reset to BOOTSEL.
                         Timer::after_millis(80).await;
                         // RP2350 bootrom reboot (datasheet §5.4.8.24):
