@@ -63,8 +63,9 @@ func (f *fakePort) feed(b string) { f.mu.Lock(); f.in = append(f.in, b...); f.mu
 
 func newFakeSerial(t *testing.T, f *fakePort, timeout time.Duration) *Serial {
 	t.Helper()
+	prev := log.Writer()
 	log.SetOutput(io.Discard)
-	t.Cleanup(func() { log.SetOutput(log.Writer()) })
+	t.Cleanup(func() { log.SetOutput(prev) })
 	return newSerial(f, "fake", timeout, func(string) (linkPort, error) { return &fakePort{}, nil })
 }
 

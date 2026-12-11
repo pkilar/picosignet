@@ -266,6 +266,10 @@ func (s *Serial) readLine() ([]byte, error) {
 // arriving before trusting the link again.
 const drainTimeout = 100 * time.Millisecond
 
+// drainMax bounds the whole drain. A device still sending after this long is
+// not finishing a late reply, and waiting on it would hold the link forever.
+const drainMax = time.Second
+
 // reconnect closes and reopens the serial port, then actively drains any
 // bytes the device emits in the following window before clearing the
 // poisoned flag. The caller must hold the exchange lock.
@@ -280,21 +284,36 @@ const drainTimeout = 100 * time.Millisecond
 // which was the main way a reply could arrive this late).
 func (s *Serial) reconnect() error {
 	s.portMu.Lock()
-	defer s.portMu.Unlock()
 	if s.closed {
+		s.portMu.Unlock()
 		return errors.New("device closed")
 	}
 	if s.port != nil {
 		_ = s.port.Close()
+		s.port = nil
 	}
+	s.portMu.Unlock()
+
+	// Open and drain without portMu: Close must not wait behind a device that
+	// is slow to open or keeps sending.
 	port, err := s.open(s.path)
 	if err != nil {
 		return fmt.Errorf("reopening %s: %w", s.path, err)
 	}
-	drainStale(port)
+	if !drainStale(port) {
+		_ = port.Close()
+		return fmt.Errorf("reopening %s: device keeps sending unsolicited data", s.path)
+	}
 	if err := port.SetReadTimeout(s.timeout); err != nil {
 		_ = port.Close()
 		return fmt.Errorf("setting read timeout: %w", err)
+	}
+
+	s.portMu.Lock()
+	defer s.portMu.Unlock()
+	if s.closed {
+		_ = port.Close()
+		return errors.New("device closed")
 	}
 	s.port = port
 	s.r.Reset(exchangeReader{s})
@@ -307,16 +326,18 @@ func (s *Serial) reconnect() error {
 
 // drainStale reads and discards bytes until drainTimeout passes with none
 // arriving, or a real read error occurs. Best-effort — it cannot prove the
-// link is clean, only reduce the odds of a stale response surviving.
-func drainStale(port linkPort) {
+// link is clean, only reduce the odds of a stale response surviving. It
+// reports false if the device was still sending when drainMax ran out.
+func drainStale(port linkPort) bool {
 	_ = port.SetReadTimeout(drainTimeout)
 	buf := make([]byte, 256)
-	for {
+	for end := time.Now().Add(drainMax); time.Now().Before(end); {
 		n, err := port.Read(buf)
 		if err != nil || n == 0 {
-			return
+			return true
 		}
 	}
+	return false
 }
 
 // Close closes the underlying port. It deliberately skips the exchange lock so
@@ -325,6 +346,11 @@ func (s *Serial) Close() error {
 	s.portMu.Lock()
 	defer s.portMu.Unlock()
 	s.closed = true
+	if s.port == nil {
+		// A reconnect is between closing the old port and installing the new
+		// one; it sees closed and discards the new one.
+		return nil
+	}
 	return s.port.Close()
 }
 
