@@ -1,6 +1,6 @@
 // Package device talks to the PicoSignet hardware over its USB CDC-ACM serial port,
 // speaking the same newline-delimited JSON the cerberus enclave does. A single
-// device processes one request at a time, so RoundTrip is mutex-serialized.
+// device processes one request at a time, so RoundTrip is serialized.
 package device
 
 import (
@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -39,17 +40,55 @@ type Conn interface {
 	Close() error
 }
 
+// linkPort is the subset of serial.Port the exchange needs; narrowing it lets
+// tests drive RoundTrip with a fake port.
+type linkPort interface {
+	Read(p []byte) (int, error)
+	Write(p []byte) (int, error)
+	Close() error
+	SetReadTimeout(t time.Duration) error
+	ResetInputBuffer() error
+}
+
 // Serial is a Conn backed by a CDC-ACM serial port.
 type Serial struct {
-	mu      sync.Mutex
-	port    serial.Port
+	// lock is a 1-slot channel rather than a mutex so a caller queued behind a
+	// slow exchange can give up when its context ends instead of blocking.
+	lock chan struct{}
+
+	// portMu guards port and closed. Close takes it without the exchange lock
+	// so it can interrupt an exchange stuck on a dead device.
+	portMu sync.Mutex
+	port   linkPort
+	closed bool
+
 	r       *bufio.Reader
 	timeout time.Duration
 	path    string
+	open    func(path string) (linkPort, error)
+	// deadline bounds the exchange in flight; only touched under lock.
+	deadline time.Time
 	// poisoned is set after any failed exchange: the device may still emit a
 	// late response, so the link must be reopened before the next request to
 	// avoid delivering a stale response to the wrong caller.
 	poisoned bool
+}
+
+func openSerialPort(path string) (linkPort, error) {
+	// Baud rate is irrelevant for USB CDC-ACM but the API requires one.
+	return serial.Open(path, &serial.Mode{BaudRate: 115200})
+}
+
+func newSerial(port linkPort, path string, timeout time.Duration, open func(string) (linkPort, error)) *Serial {
+	s := &Serial{
+		lock:    make(chan struct{}, 1),
+		port:    port,
+		timeout: timeout,
+		path:    path,
+		open:    open,
+	}
+	s.r = bufio.NewReaderSize(exchangeReader{s}, 4096)
+	return s
 }
 
 // sysfsUSBRoot is the Linux sysfs directory with one entry per USB device.
@@ -111,8 +150,7 @@ func OpenSerial(path, usbSerial string, timeout time.Duration) (*Serial, error) 
 	if timeout <= 0 {
 		timeout = DefaultTimeout
 	}
-	// Baud rate is irrelevant for USB CDC-ACM but the API requires one.
-	port, err := serial.Open(path, &serial.Mode{BaudRate: 115200})
+	port, err := openSerialPort(path)
 	if err != nil {
 		return nil, fmt.Errorf("opening %s: %w", path, err)
 	}
@@ -120,18 +158,35 @@ func OpenSerial(path, usbSerial string, timeout time.Duration) (*Serial, error) 
 		_ = port.Close()
 		return nil, fmt.Errorf("setting read timeout: %w", err)
 	}
-	return &Serial{
-		port:    port,
-		r:       bufio.NewReaderSize(timeoutReader{port}, 4096),
-		timeout: timeout,
-		path:    path,
-	}, nil
+	return newSerial(port, path, timeout, openSerialPort), nil
 }
 
-// RoundTrip writes one request line and reads one response line.
+// errTimeout wraps both sentinels so callers can match either
+// context.DeadlineExceeded or os.ErrDeadlineExceeded.
+func errTimeout(what string) error {
+	return fmt.Errorf("%s: %w: %w", what, context.DeadlineExceeded, os.ErrDeadlineExceeded)
+}
+
+func (s *Serial) curPort() linkPort {
+	s.portMu.Lock()
+	defer s.portMu.Unlock()
+	return s.port
+}
+
+// RoundTrip writes one request line and reads one response line. The whole
+// exchange must finish within the configured timeout (or the tighter ctx
+// deadline); the budget is per exchange, not per read, so a device dripping
+// one byte at a time cannot hold the link forever.
 func (s *Serial) RoundTrip(ctx context.Context, req []byte) ([]byte, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	select {
+	case s.lock <- struct{}{}:
+		defer func() { <-s.lock }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 
 	// A previous exchange failed mid-flight (e.g. a read timeout). The device
 	// may still emit that response later, so reopen the port — discarding any
@@ -143,31 +198,68 @@ func (s *Serial) RoundTrip(ctx context.Context, req []byte) ([]byte, error) {
 		}
 	}
 
-	if d, ok := ctx.Deadline(); ok {
-		// Honor a tighter caller deadline by adjusting the port read timeout.
-		if remaining := time.Until(d); remaining > 0 && remaining < s.timeout {
-			_ = s.port.SetReadTimeout(remaining)
-			defer func() { _ = s.port.SetReadTimeout(s.timeout) }()
-		}
+	// The wait for the lock may have consumed the caller's budget.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	s.deadline = time.Now().Add(s.timeout)
+	if d, ok := ctx.Deadline(); ok && d.Before(s.deadline) {
+		s.deadline = d
 	}
 
+	// Anything received before we send is unsolicited; drop it so it cannot be
+	// returned as this request's reply.
+	port := s.curPort()
+	if err := port.ResetInputBuffer(); err != nil {
+		s.poisoned = true
+		return nil, fmt.Errorf("discarding stale input: %w", err)
+	}
+	s.r.Reset(exchangeReader{s})
+
 	line := append(append([]byte(nil), req...), '\n')
-	if _, err := s.port.Write(line); err != nil {
+	if _, err := port.Write(line); err != nil {
 		s.poisoned = true
 		return nil, fmt.Errorf("writing request: %w", err)
 	}
-	resp, err := s.r.ReadBytes('\n')
+	resp, err := s.readLine()
 	if err != nil {
 		// Any read failure (timeout included) leaves framing desynchronized.
 		s.poisoned = true
-		return nil, fmt.Errorf("reading response: %w", err)
+		return nil, err
 	}
-	if len(resp) > maxLine {
-		// Oversize/garbled framing — treat the link as untrustworthy.
+	if s.r.Buffered() > 0 {
+		// The device sent more than one line for one request; we cannot tell
+		// which belongs to whom, so do not hand either out.
 		s.poisoned = true
-		return nil, errors.New("response exceeds maximum line length")
+		return nil, errors.New("unexpected extra data after response")
 	}
 	return resp[:len(resp)-1], nil // strip trailing newline
+}
+
+// readLine reads up to and including the next newline, giving up as soon as
+// more than maxLine bytes have arrived without one. ReadSlice yields in
+// buffer-sized chunks, so the cap is enforced while reading rather than after
+// an unbounded accumulation.
+func (s *Serial) readLine() ([]byte, error) {
+	var acc []byte
+	for {
+		chunk, err := s.r.ReadSlice('\n')
+		acc = append(acc, chunk...)
+		if len(acc) > maxLine {
+			// Oversize/garbled framing — treat the link as untrustworthy.
+			return nil, errors.New("response exceeds maximum line length")
+		}
+		switch {
+		case err == nil:
+			return acc, nil
+		case errors.Is(err, bufio.ErrBufferFull):
+			continue
+		case errors.Is(err, os.ErrDeadlineExceeded):
+			return nil, errTimeout("reading response")
+		default:
+			return nil, fmt.Errorf("reading response: %w", err)
+		}
+	}
 }
 
 // drainTimeout bounds how long reconnect waits for stale bytes to stop
@@ -176,7 +268,7 @@ const drainTimeout = 100 * time.Millisecond
 
 // reconnect closes and reopens the serial port, then actively drains any
 // bytes the device emits in the following window before clearing the
-// poisoned flag. The caller must hold s.mu.
+// poisoned flag. The caller must hold the exchange lock.
 //
 // Reopening the OS handle does not by itself guarantee a clean slate: the
 // underlying serial library issues no explicit flush, and a still-in-flight
@@ -187,10 +279,15 @@ const drainTimeout = 100 * time.Millisecond
 // device-side fix (the firmware no longer blocks a response on PIN backoff,
 // which was the main way a reply could arrive this late).
 func (s *Serial) reconnect() error {
+	s.portMu.Lock()
+	defer s.portMu.Unlock()
+	if s.closed {
+		return errors.New("device closed")
+	}
 	if s.port != nil {
 		_ = s.port.Close()
 	}
-	port, err := serial.Open(s.path, &serial.Mode{BaudRate: 115200})
+	port, err := s.open(s.path)
 	if err != nil {
 		return fmt.Errorf("reopening %s: %w", s.path, err)
 	}
@@ -200,15 +297,18 @@ func (s *Serial) reconnect() error {
 		return fmt.Errorf("setting read timeout: %w", err)
 	}
 	s.port = port
-	s.r = bufio.NewReaderSize(timeoutReader{port}, 4096)
+	s.r.Reset(exchangeReader{s})
 	s.poisoned = false
+	// Reopening drops DTR, which the firmware treats as a host disconnect and
+	// re-locks. Operators need to see why a device suddenly wants unlocking.
+	log.Printf("device: reopened %s after a failed exchange; this dropped DTR, which re-locks a production device until it is unlocked again", s.path)
 	return nil
 }
 
 // drainStale reads and discards bytes until drainTimeout passes with none
 // arriving, or a real read error occurs. Best-effort — it cannot prove the
 // link is clean, only reduce the odds of a stale response surviving.
-func drainStale(port serial.Port) {
+func drainStale(port linkPort) {
 	_ = port.SetReadTimeout(drainTimeout)
 	buf := make([]byte, 256)
 	for {
@@ -219,19 +319,32 @@ func drainStale(port serial.Port) {
 	}
 }
 
-// Close closes the underlying port.
+// Close closes the underlying port. It deliberately skips the exchange lock so
+// it can unblock a stuck exchange; later reconnects are refused.
 func (s *Serial) Close() error {
+	s.portMu.Lock()
+	defer s.portMu.Unlock()
+	s.closed = true
 	return s.port.Close()
 }
 
-// timeoutReader converts go.bug.st/serial's (0, nil) timeout signal into an
-// error, so bufio's ReadBytes terminates instead of spinning.
-type timeoutReader struct {
-	p serial.Port
+// exchangeReader feeds bufio from the current port, enforcing the exchange
+// deadline on every read and converting go.bug.st/serial's (0, nil) timeout
+// signal into an error so ReadSlice terminates instead of spinning.
+type exchangeReader struct {
+	s *Serial
 }
 
-func (t timeoutReader) Read(b []byte) (int, error) {
-	n, err := t.p.Read(b)
+func (e exchangeReader) Read(b []byte) (int, error) {
+	remaining := time.Until(e.s.deadline)
+	if remaining <= 0 {
+		return 0, os.ErrDeadlineExceeded
+	}
+	p := e.s.curPort()
+	if err := p.SetReadTimeout(remaining); err != nil {
+		return 0, err
+	}
+	n, err := p.Read(b)
 	if err == nil && n == 0 {
 		return 0, os.ErrDeadlineExceeded
 	}
