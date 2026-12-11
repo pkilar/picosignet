@@ -709,6 +709,9 @@ impl<E: EntropySource, M: Monotonic, F: FlashStore> Hsm<E, M, F> {
                     Err(_) => return HsmResponse::err(ERR_INTERNAL, "key derivation failed"),
                 };
                 let nonce = self.drbg.random_array::<12>();
+                // The DRBG could otherwise replay the scalar it just produced
+                // while the device sits locked.
+                self.drbg.ratchet();
                 let blob = wrap_secret(
                     &kek,
                     KeyAlg::P384,
@@ -820,6 +823,9 @@ impl<E: EntropySource, M: Monotonic, F: FlashStore> Hsm<E, M, F> {
                 // Fill it from the DRBG rather than store a constant; draw it
                 // last so the secret and nonce draws are unchanged.
                 let salt = pin_salt.unwrap_or_else(|| self.drbg.random_array::<16>());
+                // The scalar must not stay recomputable from the DRBG state
+                // once this session locks.
+                self.drbg.ratchet();
                 let blob = wrap_secret(
                     &kek,
                     KeyAlg::P384,

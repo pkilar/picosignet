@@ -160,8 +160,10 @@ so only firmware signed with the project boot key ever runs (see
   already running" means our signed firmware — but a signing-key compromise or
   a firmware bug is still game over. Keep the boot key offline. To keep what
   a later memory disclosure could find small, PINs are wiped from the USB
-  packet, the request line and the parsed request once handled, and the
-  Argon2id working memory is wiped after each derivation.
+  packet, the request line and the parsed request once handled, the
+  Argon2id working memory is wiped after each derivation, and the DRBG is
+  re-keyed right after it produces the CA key, so a locked device does not
+  still hold that key in its generator state.
 - **Possession of an unlocked/dev device.** Dev mode signs for whoever holds
   it; that is its purpose. Production mode re-locks on USB reset/suspend and
   when the host closes the serial port (DTR falling edge), so an unlock lasts
