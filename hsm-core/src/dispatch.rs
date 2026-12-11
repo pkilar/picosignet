@@ -673,7 +673,11 @@ impl<E: EntropySource, M: Monotonic, F: FlashStore> Hsm<E, M, F> {
             }
             "prod" => {
                 let pin = match &req.pin {
-                    Some(p) if (PIN_MIN..=PIN_MAX).contains(&p.len()) => p.clone(),
+                    // A copy, because `req` is still borrowed for its other
+                    // fields; wiped on drop like the request itself.
+                    Some(p) if (PIN_MIN..=PIN_MAX).contains(&p.len()) => {
+                        Zeroizing::new(p.clone())
+                    }
                     Some(_) => {
                         return HsmResponse::err(
                             ERR_BAD_REQUEST,

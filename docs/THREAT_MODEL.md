@@ -166,7 +166,12 @@ so only firmware signed with the project boot key ever runs (see
   packet, the request line and the parsed request once handled, the
   Argon2id working memory is wiped after each derivation, and the DRBG is
   re-keyed right after it produces the CA key, so a locked device does not
-  still hold that key in its generator state.
+  still hold that key in its generator state. The wiping is best effort, not
+  complete: a PIN written with JSON escapes passes through the decoder's
+  scratch buffer, a request that fails to parse after its PIN field drops
+  that field unwiped, the HKDF state behind each KEK derivation is freed
+  as it is, and the last USB packet stays in the controller's endpoint
+  buffer until the next one overwrites it.
 - **Possession of an unlocked/dev device.** Dev mode signs for whoever holds
   it; that is its purpose. Production mode re-locks on USB reset, suspend and
   de-configuration, and when the host closes the serial port (DTR falling
