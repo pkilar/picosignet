@@ -345,6 +345,7 @@ impl<E: EntropySource, M: Monotonic, F: FlashStore> Hsm<E, M, F> {
                         // must not come back as an ordinary prodLocked one.
                         if attempts >= c.max_retries as usize {
                             self.enter_locked_out();
+                            self.wipe_key_after_lockout();
                         } else {
                             self.state = DeviceState::ProdLocked;
                         }
@@ -675,9 +676,7 @@ impl<E: EntropySource, M: Monotonic, F: FlashStore> Hsm<E, M, F> {
                 let pin = match &req.pin {
                     // A copy, because `req` is still borrowed for its other
                     // fields; wiped on drop like the request itself.
-                    Some(p) if (PIN_MIN..=PIN_MAX).contains(&p.len()) => {
-                        Zeroizing::new(p.clone())
-                    }
+                    Some(p) if (PIN_MIN..=PIN_MAX).contains(&p.len()) => Zeroizing::new(p.clone()),
                     Some(_) => {
                         return HsmResponse::err(
                             ERR_BAD_REQUEST,
@@ -1290,6 +1289,7 @@ impl<E: EntropySource, M: Monotonic, F: FlashStore> Hsm<E, M, F> {
         // spent, whatever the in-memory state says.
         if prior_failures >= cfg.max_retries as usize {
             self.enter_locked_out();
+            self.wipe_key_after_lockout();
             return Err(pin_error(
                 ERR_LOCKED_OUT,
                 "too many attempts; device locked out",
@@ -1373,6 +1373,23 @@ impl<E: EntropySource, M: Monotonic, F: FlashStore> Hsm<E, M, F> {
                     Err(pin_error(ERR_BAD_PIN, "incorrect PIN", remaining, backoff))
                 }
             }
+        }
+    }
+
+    /// With `wipeOnLockout`, make sure a locked-out device no longer holds its
+    /// key. The wipe normally happens with the last wrong attempt, but that
+    /// attempt is counted in flash before the PIN is checked: power lost in
+    /// between leaves the budget spent and the key in place, and a wipe that
+    /// failed is otherwise never tried again. Nothing is lost by finishing
+    /// the job here, since a locked-out device only leaves that state through
+    /// a factory reset. Best effort: a failure leaves the key for the next
+    /// boot or attempt to retry.
+    fn wipe_key_after_lockout(&mut self) {
+        let wipe = self
+            .config
+            .is_some_and(|c| c.mode == Mode::Prod && c.wipe_on_lockout);
+        if wipe && self.stored_ca.is_some() && self.erase_key_verified() {
+            self.stored_ca = None;
         }
     }
 
@@ -2179,6 +2196,51 @@ mod tests {
         h.relock_on_transport_reset();
         call(&mut h, r#"{"hsm":{"status":{}}}"#);
         assert!(!h.take_reboot_requested());
+    }
+
+    #[test]
+    fn lockout_reached_by_a_power_cut_still_wipes_the_key() {
+        // The last attempt is counted in flash before the PIN is checked. If
+        // power is lost during the KDF, the next boot finds the budget spent
+        // and must finish what wipeOnLockout promised.
+        let mut flash = MockFlash::new();
+        {
+            let mut h = Hsm::boot(MockEntropy::new(1), MockClock::new(), &mut flash);
+            let r = call(
+                &mut h,
+                r#"{"hsm":{"init":{"mode":"prod","pin":"hunter2pw","maxRetries":2,"wipeOnLockout":true}}}"#,
+            );
+            assert_eq!(r["hsm"]["init"]["ok"], true, "{r}");
+            let wrong = call(&mut h, r#"{"hsm":{"unlock":{"pin":"wrongpin"}}}"#);
+            assert_eq!(wrong["hsm"]["error"]["code"], "ERR_BAD_PIN", "{wrong}");
+        }
+        // The second attempt got as far as its tick, then the power went.
+        assert_eq!(pin::tick(&mut flash).unwrap(), 2);
+        assert!(storage::KEY.read_latest(&mut flash).unwrap().is_some());
+
+        let mut h = Hsm::boot(MockEntropy::new(2), MockClock::new(), &mut flash);
+        let s = call(&mut h, r#"{"hsm":{"status":{}}}"#);
+        assert_eq!(s["hsm"]["status"]["state"], "lockedOut", "{s}");
+        assert_eq!(s["hsm"]["status"]["keyPresent"], false, "{s}");
+        drop(h);
+        assert!(storage::KEY.read_latest(&mut flash).unwrap().is_none());
+    }
+
+    #[test]
+    fn lockout_without_wipe_keeps_the_key_across_reboot() {
+        let mut flash = MockFlash::new();
+        {
+            let mut h = Hsm::boot(MockEntropy::new(1), MockClock::new(), &mut flash);
+            call(
+                &mut h,
+                r#"{"hsm":{"init":{"mode":"prod","pin":"hunter2pw","maxRetries":1}}}"#,
+            );
+        }
+        assert_eq!(pin::tick(&mut flash).unwrap(), 1);
+        let mut h = Hsm::boot(MockEntropy::new(2), MockClock::new(), &mut flash);
+        let s = call(&mut h, r#"{"hsm":{"status":{}}}"#);
+        assert_eq!(s["hsm"]["status"]["state"], "lockedOut", "{s}");
+        assert_eq!(s["hsm"]["status"]["keyPresent"], true, "{s}");
     }
 
     #[test]
