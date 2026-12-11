@@ -120,7 +120,7 @@ Error object: `{"code":"ERR_*","message":"…","remainingAttempts":N,"backoffMs"
 | ---------------- | ---------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
 | init (dev)       | `{"hsm":{"init":{"mode":"dev"}}}`                                                  | `{"hsm":{"init":{"ok":true,"mode":"dev"}}}`                                                                                      |
 | init (prod)      | `{"hsm":{"init":{"mode":"prod","pin":"…","maxRetries":10,"wipeOnLockout":false}}}` | `{"hsm":{"init":{"ok":true,"mode":"prod"}}}`                                                                                     |
-| generateKey      | `{"hsm":{"generateKey":{"force":false}}}`                                          | `{"hsm":{"generateKey":{"ok":true,"publicKey":"ecdsa-sha2-nistp384 AAAA… picosignet-ca"}}}`                                      |
+| generateKey      | `{"hsm":{"generateKey":{"force":false,"pin":"…"}}}`                                | `{"hsm":{"generateKey":{"ok":true,"publicKey":"ecdsa-sha2-nistp384 AAAA… picosignet-ca"}}}`                                      |
 | getPublicKey     | `{"hsm":{"getPublicKey":{}}}`                                                      | `{"hsm":{"getPublicKey":{"publicKey":"…"}}}`                                                                                     |
 | unlock           | `{"hsm":{"unlock":{"pin":"…"}}}`                                                   | `{"hsm":{"unlock":{"ok":true}}}`                                                                                                 |
 | lock             | `{"hsm":{"lock":{}}}`                                                              | `{"hsm":{"lock":{"ok":true}}}`                                                                                                   |
@@ -201,7 +201,10 @@ write that left one copy damaged while the other still serves reads.
 - **Modes are not switched in place**: dev↔prod requires `factoryReset` (which
   destroys the key) then `init`. This is the one-way production property.
 - **prod init generates the key** (it has the PIN); `generateKey` in dev creates
-  the key, and in prod (unlocked) rotates it with `force`.
+  the key, and in prod (unlocked) rotates it with `force`. Replacing an existing
+  prod key destroys the old one, so `force` also needs `pin` there (verified and
+  counted like `unlock`) unless physical recovery was latched at boot; without
+  it the reply is `ERR_BAD_REQUEST`. Dev mode has no PIN and ignores the field.
 
 ### Ed25519 CA keys from earlier firmware
 
@@ -218,10 +221,11 @@ and PIN:
   and `ping` reports `signerLoaded:false`.
 - `getPublicKey` returns `ERR_LEGACY_KEY` with the same message, so nothing
   hands out the old CA key for a new `TrustedUserCAKeys` entry.
-- `generateKey` with `force:true` (dev, or prod after `unlock`) replaces it with
-  a P-384 key wrapped under the current PIN.
+- `generateKey` with `force:true` (dev, or prod after `unlock` and with `pin`)
+  replaces it with a P-384 key wrapped under the current PIN.
 
-To migrate: flash the firmware, `unlock`, run `generateKey` with `force:true`,
+To migrate: flash the firmware, `unlock`, run `generateKey` with `force:true`
+and the PIN,
 add the returned `ecdsa-sha2-nistp384` line to sshd's `TrustedUserCAKeys`, and
 remove the old `ssh-ed25519` CA line once certificates it signed have expired
 (24 h at most).

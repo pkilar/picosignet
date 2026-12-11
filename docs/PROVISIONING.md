@@ -255,6 +255,10 @@ picosignet unlock --bridge unix:/run/picosignet/mgmt.sock     # prod only
 picosignet generate-key --force --bridge unix:/run/picosignet/mgmt.sock > ca-p384.pub
 ```
 
+`generate-key --force` asks you to type `REPLACE` (skip with `--yes`) and, on a
+production device, for the PIN again: the device does not let an unlocked
+session alone replace the CA key.
+
 Add the `ecdsa-sha2-nistp384` line to each server's `TrustedUserCAKeys` file next
 to the old `ssh-ed25519` line, reload sshd, and confirm with
 `picosignet self-test`. Remove the old line once the certificates it signed

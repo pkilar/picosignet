@@ -49,6 +49,8 @@ type InitReq struct {
 
 type GenerateKey struct {
 	Force bool `json:"force,omitempty"`
+	// Pin is required to replace an existing key on an unlocked prod device.
+	Pin string `json:"pin,omitempty"`
 }
 
 type PinReq struct {

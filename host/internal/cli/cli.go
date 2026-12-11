@@ -196,6 +196,18 @@ func devicePromptsForPin(conn device.Conn, timeout time.Duration) bool {
 	return body.Status.Mode == "prod"
 }
 
+// keyReplacementNeeds reports what `generate-key --force` has to ask for: a
+// confirmation when a key is present, and the PIN as well when that key is on
+// a prod device. A status error answers yes to both, for the same reason as
+// devicePromptsForPin.
+func keyReplacementNeeds(conn device.Conn, timeout time.Duration) (keyPresent, prod bool) {
+	body, err := sendHsm(conn, &hsmproto.Request{Status: &hsmproto.Empty{}}, timeout)
+	if err != nil || body.Status == nil {
+		return true, true
+	}
+	return body.Status.KeyPresent, body.Status.Mode == "prod"
+}
+
 // pipedStdin is a persistent reader for non-interactive PIN entry, so a
 // multi-prompt flow (change-pin) reads successive lines correctly.
 var pipedStdin *bufio.Reader
@@ -390,7 +402,9 @@ func cmdInit(args []string) error {
 func cmdGenerateKey(args []string) error {
 	fs := flag.NewFlagSet("generate-key", flag.ContinueOnError)
 	c := bindCommon(fs)
-	force := fs.Bool("force", false, "overwrite an existing key")
+	force := fs.Bool("force", false, "replace an existing key (asks for confirmation and, in prod mode, the PIN)")
+	yes := fs.Bool("yes", false, "skip the interactive confirmation for --force")
+	physicalRecovery := fs.Bool("physical-recovery", false, "GPIO15 was held low during device reset; suppress PIN prompt only")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -399,7 +413,29 @@ func cmdGenerateKey(args []string) error {
 		return err
 	}
 	defer conn.Close()
-	body, err := sendHsm(conn, &hsmproto.Request{GenerateKey: &hsmproto.GenerateKey{Force: *force}}, c.timeout)
+	req := &hsmproto.GenerateKey{Force: *force}
+	if *force {
+		// Replacing a key destroys the old one for good, so it gets the same
+		// care as factory-reset: a typed confirmation, and in prod mode the
+		// PIN, which the device demands even while unlocked.
+		keyPresent, prod := keyReplacementNeeds(conn, c.timeout)
+		if keyPresent && !*yes {
+			fmt.Fprint(os.Stderr, "This REPLACES the CA key and destroys the old one. Type REPLACE to confirm: ")
+			var typed string
+			_, _ = fmt.Scanln(&typed)
+			if typed != "REPLACE" {
+				return errors.New("aborted")
+			}
+		}
+		if keyPresent && prod && !*physicalRecovery {
+			pin, err := readSecret("PIN: ")
+			if err != nil {
+				return err
+			}
+			req.Pin = pin
+		}
+	}
+	body, err := sendHsm(conn, &hsmproto.Request{GenerateKey: req}, c.timeout)
 	if err != nil {
 		return err
 	}

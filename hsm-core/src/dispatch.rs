@@ -768,6 +768,28 @@ impl<E: EntropySource, M: Monotonic, F: FlashStore> Hsm<E, M, F> {
                 if self.stored_ca.is_some() && !req.force {
                     return HsmResponse::err(ERR_KEY_EXISTS, "key already exists; pass force=true");
                 }
+                // Replacing a production CA key destroys the old one, so it
+                // takes the same proof as `factoryReset`: an unlocked session
+                // alone (whoever reaches the port while the bridge holds it
+                // open) is not enough.
+                if self.state == DeviceState::ProdReady
+                    && self.stored_ca.is_some()
+                    && !self.physical_recovery_authorized
+                {
+                    match &req.pin {
+                        Some(pin) => {
+                            if let Err(resp) = self.verify_pin(pin) {
+                                return resp;
+                            }
+                        }
+                        None => {
+                            return HsmResponse::err(
+                                ERR_BAD_REQUEST,
+                                "replacing the CA key requires a PIN or physical recovery held low during reset",
+                            )
+                        }
+                    }
+                }
                 let wrap_type = match self.config.map(|c| c.mode) {
                     Some(Mode::Dev) => WrapType::DevKek,
                     Some(Mode::Prod) => WrapType::PinKek,
@@ -2064,6 +2086,67 @@ mod tests {
     }
 
     #[test]
+    fn replacing_a_prod_key_requires_pin_or_physical_recovery() {
+        // An unlocked session must not be enough to destroy the CA key: the
+        // bridge holds the port open, so anyone who reaches the management
+        // socket would otherwise be able to rotate it away.
+        let mut h = boot();
+        call(
+            &mut h,
+            r#"{"hsm":{"init":{"mode":"prod","pin":"hunter2pw"}}}"#,
+        );
+        call(&mut h, r#"{"hsm":{"unlock":{"pin":"hunter2pw"}}}"#);
+        let original = call(&mut h, r#"{"hsm":{"getPublicKey":{}}}"#)["hsm"]["getPublicKey"]
+            ["publicKey"]
+            .clone();
+        assert!(original.is_string(), "{original}");
+
+        let denied = call(&mut h, r#"{"hsm":{"generateKey":{"force":true}}}"#);
+        assert_eq!(
+            denied["hsm"]["error"]["code"], "ERR_BAD_REQUEST",
+            "{denied}"
+        );
+        let wrong = call(
+            &mut h,
+            r#"{"hsm":{"generateKey":{"force":true,"pin":"wrongpin"}}}"#,
+        );
+        assert_eq!(wrong["hsm"]["error"]["code"], "ERR_BAD_PIN", "{wrong}");
+        let kept = call(&mut h, r#"{"hsm":{"getPublicKey":{}}}"#);
+        assert_eq!(kept["hsm"]["getPublicKey"]["publicKey"], original);
+
+        h.set_physical_recovery_authorized(true);
+        let rotated = call(&mut h, r#"{"hsm":{"generateKey":{"force":true}}}"#);
+        assert_eq!(rotated["hsm"]["generateKey"]["ok"], true, "{rotated}");
+        assert_ne!(rotated["hsm"]["generateKey"]["publicKey"], original);
+    }
+
+    #[test]
+    fn replacing_a_prod_key_with_the_pin_keeps_the_session_unlocked() {
+        let mut h = boot();
+        call(
+            &mut h,
+            r#"{"hsm":{"init":{"mode":"prod","pin":"hunter2pw"}}}"#,
+        );
+        call(&mut h, r#"{"hsm":{"unlock":{"pin":"hunter2pw"}}}"#);
+        let original = call(&mut h, r#"{"hsm":{"getPublicKey":{}}}"#)["hsm"]["getPublicKey"]
+            ["publicKey"]
+            .clone();
+
+        let rotated = call(
+            &mut h,
+            r#"{"hsm":{"generateKey":{"force":true,"pin":"hunter2pw"}}}"#,
+        );
+        assert_eq!(rotated["hsm"]["generateKey"]["ok"], true, "{rotated}");
+        assert_ne!(rotated["hsm"]["generateKey"]["publicKey"], original);
+        let s = call(&mut h, r#"{"hsm":{"status":{}}}"#);
+        assert_eq!(s["hsm"]["status"]["state"], "prodReady");
+        // The new key is wrapped under the same PIN.
+        call(&mut h, r#"{"hsm":{"lock":{}}}"#);
+        let u = call(&mut h, r#"{"hsm":{"unlock":{"pin":"hunter2pw"}}}"#);
+        assert_eq!(u["hsm"]["unlock"]["ok"], true, "{u}");
+    }
+
+    #[test]
     fn locked_out_recovery_never_verifies_pin_but_allows_physical_reboot() {
         let mut h = boot();
         call(
@@ -2952,7 +3035,13 @@ mod tests {
         // Rotation needs force, like any key replacement.
         let r = call(&mut h, r#"{"hsm":{"generateKey":{}}}"#);
         assert_eq!(r["hsm"]["error"]["code"], "ERR_KEY_EXISTS", "{r}");
+        // ...and, in production, the PIN again.
         let r = call(&mut h, r#"{"hsm":{"generateKey":{"force":true}}}"#);
+        assert_eq!(r["hsm"]["error"]["code"], "ERR_BAD_REQUEST", "{r}");
+        let r = call(
+            &mut h,
+            r#"{"hsm":{"generateKey":{"force":true,"pin":"correct horse"}}}"#,
+        );
         let ca_line = r["hsm"]["generateKey"]["publicKey"]
             .as_str()
             .unwrap()

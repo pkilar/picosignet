@@ -66,8 +66,9 @@ so only firmware signed with the project boot key ever runs (see
   the AEAD tag check (no faster oracle); each *online* guess costs a full
   Argon2id pass (m = 256 KiB, t = 23 by default: ≈1 s on-device, fixed at
   init). `factoryReset` and `rebootBootloader` require the same PIN once a
-  device is `prodLocked`/`prodReady`; forgotten-PIN recovery requires GPIO15
-  held low during reset. `lockedOut` accepts only that boot-latched physical
+  device is `prodLocked`/`prodReady`, and so does replacing the key with
+  `generateKey` (`force`) on an unlocked one; forgotten-PIN recovery requires
+  GPIO15 held low during reset. `lockedOut` accepts only that boot-latched physical
   recovery, never another PIN guess. USB possession alone cannot destroy the
   CA key or force the device into the USB bootloader.
 - **Online PIN brute force.** The retry counter is persisted *before* each

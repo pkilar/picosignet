@@ -247,10 +247,15 @@ pub struct InitReq {
     pub wipe_on_lockout: Option<bool>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct GenerateKeyReq {
     #[serde(default)]
     pub force: bool,
+    /// Current PIN — required to replace an existing CA key (`force`) on a
+    /// `prodReady` device unless the firmware latched physical recovery at
+    /// boot. Reuses the same verification and accounting as `hsm.unlock`.
+    #[serde(default)]
+    pub pin: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize, Zeroize, ZeroizeOnDrop)]
