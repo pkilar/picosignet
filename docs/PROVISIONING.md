@@ -113,6 +113,10 @@ scripts/provision_production.sh P5       # [BURN] optional: glitch-detector
                                           #   PICOBOOT disable
 ```
 
+Every stage requires exactly one RP2350 in BOOTSEL mode and prints it (bus,
+address, serial) in each confirmation gate. With several boards attached, pin
+one with `PICOTOOL_DEVICE_SEL='--bus 1 --address 7'` (or `--ser <serial>`).
+
 Order of operations is the safety mechanism:
 
 - **P1** proves the *signed* image boots while the bootrom still ignores
