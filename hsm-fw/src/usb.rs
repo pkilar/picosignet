@@ -258,8 +258,12 @@ async fn session<'c, 't, 'f, 'l>(
                     led.busy().await;
                     let resp = hsm.process_line(&line);
                     led.set_state(hsm.state()).await;
+                    // Consume the request before the write: if the ack cannot
+                    // be delivered the session ends here, and a flag left set
+                    // would reboot on a later opener's request instead.
+                    let reboot = hsm.take_reboot_requested();
                     write_framed(tx, &resp).await?;
-                    if hsm.take_reboot_requested() {
+                    if reboot {
                         // Let the ack drain to the host, then reset to BOOTSEL.
                         Timer::after_millis(80).await;
                         // RP2350 bootrom reboot (datasheet §5.4.8.24):
@@ -320,8 +324,8 @@ impl PortState {
 
 /// The opener closed the port: relock, so the next opener does not inherit
 /// its unlock, and forget any half-received line. The session keeps running:
-/// the host may reopen the port. Relocking is a no-op in dev mode
-/// (`relock_on_transport_reset` itself does nothing there).
+/// the host may reopen the port. In dev mode there is nothing to relock;
+/// `relock_on_transport_reset` only drops a pending bootloader reboot there.
 async fn end_opener(
     asm: &mut LineAssembler,
     hsm: &mut Hsm<TrngEntropy<'_>, EmbassyClock, EmbassyFlash<'_>>,

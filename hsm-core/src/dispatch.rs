@@ -1431,13 +1431,18 @@ impl<E: EntropySource, M: Monotonic, F: FlashStore> Hsm<E, M, F> {
     /// `docs/THREAT_MODEL.md` documents production devices as re-locking on
     /// exactly those events. Production state and config are checked
     /// independently so a fault cannot suppress cleanup by desynchronizing
-    /// them; genuine dev mode retains its normal no-lock behavior.
+    /// them; genuine dev mode retains its normal no-lock behavior. In every
+    /// mode it also drops a bootloader reboot that was requested but not yet
+    /// carried out.
     pub fn relock_on_transport_reset(&mut self) {
         let production_state = matches!(
             self.state,
             DeviceState::ProdLocked | DeviceState::ProdReady | DeviceState::LockedOut
         );
         let production_config = self.config.map(|c| c.mode) == Some(Mode::Prod);
+        // A reboot the previous opener asked for but never saw acknowledged
+        // must not fire on the next opener's first request.
+        self.reboot_requested = false;
         if production_state || production_config {
             self.drop_live_secrets();
             if self.state == DeviceState::ProdReady {
@@ -2150,6 +2155,26 @@ mod tests {
         call(&mut h, r#"{"hsm":{"lock":{}}}"#);
         let u = call(&mut h, r#"{"hsm":{"unlock":{"pin":"hunter2pw"}}}"#);
         assert_eq!(u["hsm"]["unlock"]["ok"], true, "{u}");
+    }
+
+    #[test]
+    fn transport_reset_drops_a_pending_bootloader_reboot() {
+        // The firmware consumes the flag only after the ack is written. If
+        // that write fails, the session ends with the flag still set, and the
+        // next opener must not inherit a reboot it never authorized.
+        let mut h = boot();
+        call(
+            &mut h,
+            r#"{"hsm":{"init":{"mode":"prod","pin":"hunter2pw"}}}"#,
+        );
+        let r = call(
+            &mut h,
+            r#"{"hsm":{"rebootBootloader":{"pin":"hunter2pw"}}}"#,
+        );
+        assert_eq!(r["hsm"]["rebootBootloader"]["ok"], true, "{r}");
+        h.relock_on_transport_reset();
+        call(&mut h, r#"{"hsm":{"status":{}}}"#);
+        assert!(!h.take_reboot_requested());
     }
 
     #[test]
