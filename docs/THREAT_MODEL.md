@@ -150,7 +150,10 @@ so only firmware signed with the project boot key ever runs (see
   reach, and a non-loopback `tcp:` listener is reachable from any host that
   can route to it. The bridge logs a startup warning for both but does not
   refuse them (vsock is the enclave contract); restrict them with the
-  hypervisor or a firewall. Management is off on every listener unless marked
+  hypervisor or a firewall. It warns again, more strongly, when such a
+  listener is marked `+mgmt`, or when a `+mgmt` unix socket is writable by
+  group or others: the protocol is plaintext, so PINs would cross that link in
+  the clear. Management is off on every listener unless marked
   `+mgmt`; the packaged management socket lives in the unit's 0750
   `RuntimeDirectory`, owned by the service's dynamic user, so in practice only
   root reaches it. Network clients see device failures only as

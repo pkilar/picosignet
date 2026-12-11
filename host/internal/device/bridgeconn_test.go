@@ -101,3 +101,20 @@ func TestBridgeRoundTripDialFailure(t *testing.T) {
 		t.Fatal("expected dial error")
 	}
 }
+
+func TestRemoteBridge(t *testing.T) {
+	for spec, want := range map[string]bool{
+		"unix:/run/picosignet/mgmt.sock": false,
+		"tcp:127.0.0.1:7000":             false,
+		"tcp:[::1]:7000":                 false,
+		"tcp:localhost:7000":             false,
+		"tcp::7000":                      false,
+		"tcp:192.0.2.10:7000":            true,
+		"tcp:hsm.example.net:7000":       true,
+		"bogus":                          false,
+	} {
+		if got := RemoteBridge(spec); got != want {
+			t.Errorf("RemoteBridge(%q) = %v, want %v", spec, got, want)
+		}
+	}
+}

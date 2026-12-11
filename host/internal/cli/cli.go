@@ -142,6 +142,9 @@ func openDevice(c *commonFlags) (device.Conn, error) {
 		if c.port != "" || c.serial != "" {
 			return nil, errors.New("--bridge is mutually exclusive with --port and --serial")
 		}
+		if device.RemoteBridge(c.bridge) {
+			fmt.Fprintf(os.Stderr, "warning: %s is not a loopback address; PINs and management commands sent through it cross the network unencrypted\n", safeText(c.bridge))
+		}
 		return device.DialBridge(c.bridge, c.timeout)
 	}
 	if c.port != "" && c.serial != "" {
