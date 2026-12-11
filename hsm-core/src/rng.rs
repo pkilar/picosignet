@@ -95,24 +95,48 @@ impl Drbg {
     /// Seed from raw entropy after health-checking it.
     pub fn seed<E: EntropySource>(&mut self, e: &mut E) -> Result<(), HalError> {
         let mut raw = [0u8; SEED_SAMPLE];
-        gather_healthy(e, &mut raw)?;
-        self.reinit(b"usbhsm-drbg-seed-v1", None, &raw);
+        let gathered = gather_healthy(e, &mut raw);
+        if gathered.is_ok() {
+            self.reinit(b"usbhsm-drbg-seed-v1", None, &raw);
+            self.seeded = true;
+            self.since_reseed = 0;
+        }
+        // Wiped on the failure path too: a rejected sample is still raw TRNG
+        // output.
         raw.zeroize();
-        self.seeded = true;
-        Ok(())
+        gathered
     }
 
     /// Reseed, folding the current state together with fresh health-checked
     /// entropy. Call before generating the CA key.
     pub fn reseed<E: EntropySource>(&mut self, e: &mut E) -> Result<(), HalError> {
         let mut raw = [0u8; SEED_SAMPLE];
-        gather_healthy(e, &mut raw)?;
+        let gathered = gather_healthy(e, &mut raw);
+        if gathered.is_ok() {
+            let mut cur = [0u8; 32];
+            self.rng.fill_bytes(&mut cur);
+            self.reinit(b"usbhsm-drbg-reseed-v1", Some(&cur), &raw);
+            cur.zeroize();
+            self.since_reseed = 0;
+        }
+        raw.zeroize();
+        gathered
+    }
+
+    /// Re-key from the generator's own output, so that nothing drawn before
+    /// this call can be recomputed from the state left in RAM.
+    ///
+    /// ChaCha20 keeps its key, its counter and a buffer of recent output, and
+    /// any earlier output follows from the first two. Call this after drawing
+    /// a long-lived secret (the CA scalar): otherwise a device that has just
+    /// generated its key holds it in the DRBG while locked, until the next
+    /// reseed or power cycle. No fresh entropy is involved, so this is not a
+    /// reseed and leaves [`Drbg::since_reseed`] alone.
+    pub fn ratchet(&mut self) {
         let mut cur = [0u8; 32];
         self.rng.fill_bytes(&mut cur);
-        self.reinit(b"usbhsm-drbg-reseed-v1", Some(&cur), &raw);
+        self.reinit(b"usbhsm-drbg-ratchet-v1", Some(&cur), &[]);
         cur.zeroize();
-        raw.zeroize();
-        Ok(())
     }
 
     /// Mix host-supplied entropy into the pool. Additive hardening only — the
@@ -124,7 +148,9 @@ impl Drbg {
     /// seeded by nothing but host-supplied bytes via `hsm.addEntropy` — which
     /// is reachable from any state, unauthenticated. `seeded` must only ever
     /// be set by [`Drbg::seed`], which requires fresh entropy to actually pass
-    /// the repetition-count/adaptive-proportion checks first.
+    /// the repetition-count/adaptive-proportion checks first. For the same
+    /// reason it does not count as a reseed: `hsm.addEntropy` must not be a way
+    /// to keep [`Drbg::since_reseed`] at zero.
     pub fn mix_host(&mut self, host: &[u8]) {
         let mut cur = [0u8; 32];
         self.rng.fill_bytes(&mut cur);
@@ -140,16 +166,29 @@ impl Drbg {
             h.update(p);
         }
         h.update(material);
-        let digest = h.finalize();
+        let mut digest = h.finalize();
         let mut seed = [0u8; 32];
         seed.copy_from_slice(&digest[..32]);
+        // Assigning over `self.rng` replaces the old key, counter and output
+        // buffer in place.
         self.rng = ChaCha20Rng::from_seed(seed);
         seed.zeroize();
-        self.since_reseed = 0;
+        digest.as_mut_slice().zeroize();
     }
 
     fn bump(&mut self) {
         self.since_reseed = self.since_reseed.saturating_add(1);
+    }
+}
+
+impl Drop for Drbg {
+    /// `rand_chacha` has no zeroize support, so overwrite the generator with
+    /// a fixed one. `black_box` keeps the store from being dropped as dead; it
+    /// is the strongest barrier available without `unsafe`.
+    fn drop(&mut self) {
+        self.rng = ChaCha20Rng::from_seed([0u8; 32]);
+        core::hint::black_box(&self.rng);
+        self.seeded = false;
     }
 }
 
@@ -313,6 +352,50 @@ mod tests {
         let mut raw = [0u8; SEED_SAMPLE];
         e.fill_raw(&mut raw).unwrap();
         assert_eq!(health_check(&raw), Ok(()));
+    }
+
+    #[test]
+    fn ratchet_makes_earlier_output_unrecoverable_from_the_state() {
+        // Two generators in the same state: one draws a secret and ratchets,
+        // the other stands for the state an attacker would rewind. After the
+        // ratchet the first no longer continues the original stream, so its
+        // state is not the original key and counter.
+        let mut a = Drbg::new();
+        a.seed(&mut MockEntropy::new(7)).unwrap();
+        let mut b = Drbg::new();
+        b.seed(&mut MockEntropy::new(7)).unwrap();
+
+        let secret: [u8; 48] = a.random_array();
+        let same: [u8; 48] = b.random_array();
+        assert_eq!(secret, same);
+
+        a.ratchet();
+        let after_a: [u8; 64] = a.random_array();
+        let after_b: [u8; 64] = b.random_array();
+        assert_ne!(after_a, after_b);
+
+        // The ratchet adds no entropy, so it stays deterministic.
+        let mut c = Drbg::new();
+        c.seed(&mut MockEntropy::new(7)).unwrap();
+        let _: [u8; 48] = c.random_array();
+        c.ratchet();
+        let after_c: [u8; 64] = c.random_array();
+        assert_eq!(after_a, after_c);
+    }
+
+    #[test]
+    fn only_trng_entropy_resets_the_reseed_counter() {
+        let mut d = Drbg::new();
+        d.seed(&mut MockEntropy::new(3)).unwrap();
+        let _: [u8; 8] = d.random_array();
+        let _: [u8; 8] = d.random_array();
+        assert_eq!(d.since_reseed(), 2);
+        d.mix_host(b"host bytes");
+        assert_eq!(d.since_reseed(), 2);
+        d.ratchet();
+        assert_eq!(d.since_reseed(), 2);
+        d.reseed(&mut MockEntropy::new(4)).unwrap();
+        assert_eq!(d.since_reseed(), 0);
     }
 
     #[test]

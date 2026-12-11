@@ -345,6 +345,7 @@ impl<E: EntropySource, M: Monotonic, F: FlashStore> Hsm<E, M, F> {
                         // must not come back as an ordinary prodLocked one.
                         if attempts >= c.max_retries as usize {
                             self.enter_locked_out();
+                            self.wipe_key_after_lockout();
                         } else {
                             self.state = DeviceState::ProdLocked;
                         }
@@ -673,7 +674,9 @@ impl<E: EntropySource, M: Monotonic, F: FlashStore> Hsm<E, M, F> {
             }
             "prod" => {
                 let pin = match &req.pin {
-                    Some(p) if (PIN_MIN..=PIN_MAX).contains(&p.len()) => p.clone(),
+                    // A copy, because `req` is still borrowed for its other
+                    // fields; wiped on drop like the request itself.
+                    Some(p) if (PIN_MIN..=PIN_MAX).contains(&p.len()) => Zeroizing::new(p.clone()),
                     Some(_) => {
                         return HsmResponse::err(
                             ERR_BAD_REQUEST,
@@ -709,6 +712,9 @@ impl<E: EntropySource, M: Monotonic, F: FlashStore> Hsm<E, M, F> {
                     Err(_) => return HsmResponse::err(ERR_INTERNAL, "key derivation failed"),
                 };
                 let nonce = self.drbg.random_array::<12>();
+                // The DRBG could otherwise replay the scalar it just produced
+                // while the device sits locked.
+                self.drbg.ratchet();
                 let blob = wrap_secret(
                     &kek,
                     KeyAlg::P384,
@@ -768,6 +774,28 @@ impl<E: EntropySource, M: Monotonic, F: FlashStore> Hsm<E, M, F> {
                 if self.stored_ca.is_some() && !req.force {
                     return HsmResponse::err(ERR_KEY_EXISTS, "key already exists; pass force=true");
                 }
+                // Replacing a production CA key destroys the old one, so it
+                // takes the same proof as `factoryReset`: an unlocked session
+                // alone (whoever reaches the port while the bridge holds it
+                // open) is not enough.
+                if self.state == DeviceState::ProdReady
+                    && self.stored_ca.is_some()
+                    && !self.physical_recovery_authorized
+                {
+                    match &req.pin {
+                        Some(pin) => {
+                            if let Err(resp) = self.verify_pin(pin) {
+                                return resp;
+                            }
+                        }
+                        None => {
+                            return HsmResponse::err(
+                                ERR_BAD_REQUEST,
+                                "replacing the CA key requires a PIN or physical recovery held low during reset",
+                            )
+                        }
+                    }
+                }
                 let wrap_type = match self.config.map(|c| c.mode) {
                     Some(Mode::Dev) => WrapType::DevKek,
                     Some(Mode::Prod) => WrapType::PinKek,
@@ -798,6 +826,9 @@ impl<E: EntropySource, M: Monotonic, F: FlashStore> Hsm<E, M, F> {
                 // Fill it from the DRBG rather than store a constant; draw it
                 // last so the secret and nonce draws are unchanged.
                 let salt = pin_salt.unwrap_or_else(|| self.drbg.random_array::<16>());
+                // The scalar must not stay recomputable from the DRBG state
+                // once this session locks.
+                self.drbg.ratchet();
                 let blob = wrap_secret(
                     &kek,
                     KeyAlg::P384,
@@ -1258,6 +1289,7 @@ impl<E: EntropySource, M: Monotonic, F: FlashStore> Hsm<E, M, F> {
         // spent, whatever the in-memory state says.
         if prior_failures >= cfg.max_retries as usize {
             self.enter_locked_out();
+            self.wipe_key_after_lockout();
             return Err(pin_error(
                 ERR_LOCKED_OUT,
                 "too many attempts; device locked out",
@@ -1344,6 +1376,23 @@ impl<E: EntropySource, M: Monotonic, F: FlashStore> Hsm<E, M, F> {
         }
     }
 
+    /// With `wipeOnLockout`, make sure a locked-out device no longer holds its
+    /// key. The wipe normally happens with the last wrong attempt, but that
+    /// attempt is counted in flash before the PIN is checked: power lost in
+    /// between leaves the budget spent and the key in place, and a wipe that
+    /// failed is otherwise never tried again. Nothing is lost by finishing
+    /// the job here, since a locked-out device only leaves that state through
+    /// a factory reset. Best effort: a failure leaves the key for the next
+    /// boot or attempt to retry.
+    fn wipe_key_after_lockout(&mut self) {
+        let wipe = self
+            .config
+            .is_some_and(|c| c.mode == Mode::Prod && c.wipe_on_lockout);
+        if wipe && self.stored_ca.is_some() && self.erase_key_verified() {
+            self.stored_ca = None;
+        }
+    }
+
     /// Erase both copies of the CA key record and confirm no valid record
     /// remains, retrying once. Returns false if key material may still be
     /// readable in flash, so callers can fail closed instead of claiming the
@@ -1403,13 +1452,18 @@ impl<E: EntropySource, M: Monotonic, F: FlashStore> Hsm<E, M, F> {
     /// `docs/THREAT_MODEL.md` documents production devices as re-locking on
     /// exactly those events. Production state and config are checked
     /// independently so a fault cannot suppress cleanup by desynchronizing
-    /// them; genuine dev mode retains its normal no-lock behavior.
+    /// them; genuine dev mode retains its normal no-lock behavior. In every
+    /// mode it also drops a bootloader reboot that was requested but not yet
+    /// carried out.
     pub fn relock_on_transport_reset(&mut self) {
         let production_state = matches!(
             self.state,
             DeviceState::ProdLocked | DeviceState::ProdReady | DeviceState::LockedOut
         );
         let production_config = self.config.map(|c| c.mode) == Some(Mode::Prod);
+        // A reboot the previous opener asked for but never saw acknowledged
+        // must not fire on the next opener's first request.
+        self.reboot_requested = false;
         if production_state || production_config {
             self.drop_live_secrets();
             if self.state == DeviceState::ProdReady {
@@ -2061,6 +2115,132 @@ mod tests {
         h.set_physical_recovery_authorized(true);
         let recovered = call(&mut h, r#"{"hsm":{"rebootBootloader":{}}}"#);
         assert_eq!(recovered["hsm"]["rebootBootloader"]["ok"], true);
+    }
+
+    #[test]
+    fn replacing_a_prod_key_requires_pin_or_physical_recovery() {
+        // An unlocked session must not be enough to destroy the CA key: the
+        // bridge holds the port open, so anyone who reaches the management
+        // socket would otherwise be able to rotate it away.
+        let mut h = boot();
+        call(
+            &mut h,
+            r#"{"hsm":{"init":{"mode":"prod","pin":"hunter2pw"}}}"#,
+        );
+        call(&mut h, r#"{"hsm":{"unlock":{"pin":"hunter2pw"}}}"#);
+        let original = call(&mut h, r#"{"hsm":{"getPublicKey":{}}}"#)["hsm"]["getPublicKey"]
+            ["publicKey"]
+            .clone();
+        assert!(original.is_string(), "{original}");
+
+        let denied = call(&mut h, r#"{"hsm":{"generateKey":{"force":true}}}"#);
+        assert_eq!(
+            denied["hsm"]["error"]["code"], "ERR_BAD_REQUEST",
+            "{denied}"
+        );
+        let wrong = call(
+            &mut h,
+            r#"{"hsm":{"generateKey":{"force":true,"pin":"wrongpin"}}}"#,
+        );
+        assert_eq!(wrong["hsm"]["error"]["code"], "ERR_BAD_PIN", "{wrong}");
+        let kept = call(&mut h, r#"{"hsm":{"getPublicKey":{}}}"#);
+        assert_eq!(kept["hsm"]["getPublicKey"]["publicKey"], original);
+
+        h.set_physical_recovery_authorized(true);
+        let rotated = call(&mut h, r#"{"hsm":{"generateKey":{"force":true}}}"#);
+        assert_eq!(rotated["hsm"]["generateKey"]["ok"], true, "{rotated}");
+        assert_ne!(rotated["hsm"]["generateKey"]["publicKey"], original);
+    }
+
+    #[test]
+    fn replacing_a_prod_key_with_the_pin_keeps_the_session_unlocked() {
+        let mut h = boot();
+        call(
+            &mut h,
+            r#"{"hsm":{"init":{"mode":"prod","pin":"hunter2pw"}}}"#,
+        );
+        call(&mut h, r#"{"hsm":{"unlock":{"pin":"hunter2pw"}}}"#);
+        let original = call(&mut h, r#"{"hsm":{"getPublicKey":{}}}"#)["hsm"]["getPublicKey"]
+            ["publicKey"]
+            .clone();
+
+        let rotated = call(
+            &mut h,
+            r#"{"hsm":{"generateKey":{"force":true,"pin":"hunter2pw"}}}"#,
+        );
+        assert_eq!(rotated["hsm"]["generateKey"]["ok"], true, "{rotated}");
+        assert_ne!(rotated["hsm"]["generateKey"]["publicKey"], original);
+        let s = call(&mut h, r#"{"hsm":{"status":{}}}"#);
+        assert_eq!(s["hsm"]["status"]["state"], "prodReady");
+        // The new key is wrapped under the same PIN.
+        call(&mut h, r#"{"hsm":{"lock":{}}}"#);
+        let u = call(&mut h, r#"{"hsm":{"unlock":{"pin":"hunter2pw"}}}"#);
+        assert_eq!(u["hsm"]["unlock"]["ok"], true, "{u}");
+    }
+
+    #[test]
+    fn transport_reset_drops_a_pending_bootloader_reboot() {
+        // The firmware consumes the flag only after the ack is written. If
+        // that write fails, the session ends with the flag still set, and the
+        // next opener must not inherit a reboot it never authorized.
+        let mut h = boot();
+        call(
+            &mut h,
+            r#"{"hsm":{"init":{"mode":"prod","pin":"hunter2pw"}}}"#,
+        );
+        let r = call(
+            &mut h,
+            r#"{"hsm":{"rebootBootloader":{"pin":"hunter2pw"}}}"#,
+        );
+        assert_eq!(r["hsm"]["rebootBootloader"]["ok"], true, "{r}");
+        h.relock_on_transport_reset();
+        call(&mut h, r#"{"hsm":{"status":{}}}"#);
+        assert!(!h.take_reboot_requested());
+    }
+
+    #[test]
+    fn lockout_reached_by_a_power_cut_still_wipes_the_key() {
+        // The last attempt is counted in flash before the PIN is checked. If
+        // power is lost during the KDF, the next boot finds the budget spent
+        // and must finish what wipeOnLockout promised.
+        let mut flash = MockFlash::new();
+        {
+            let mut h = Hsm::boot(MockEntropy::new(1), MockClock::new(), &mut flash);
+            let r = call(
+                &mut h,
+                r#"{"hsm":{"init":{"mode":"prod","pin":"hunter2pw","maxRetries":2,"wipeOnLockout":true}}}"#,
+            );
+            assert_eq!(r["hsm"]["init"]["ok"], true, "{r}");
+            let wrong = call(&mut h, r#"{"hsm":{"unlock":{"pin":"wrongpin"}}}"#);
+            assert_eq!(wrong["hsm"]["error"]["code"], "ERR_BAD_PIN", "{wrong}");
+        }
+        // The second attempt got as far as its tick, then the power went.
+        assert_eq!(pin::tick(&mut flash).unwrap(), 2);
+        assert!(storage::KEY.read_latest(&mut flash).unwrap().is_some());
+
+        let mut h = Hsm::boot(MockEntropy::new(2), MockClock::new(), &mut flash);
+        let s = call(&mut h, r#"{"hsm":{"status":{}}}"#);
+        assert_eq!(s["hsm"]["status"]["state"], "lockedOut", "{s}");
+        assert_eq!(s["hsm"]["status"]["keyPresent"], false, "{s}");
+        drop(h);
+        assert!(storage::KEY.read_latest(&mut flash).unwrap().is_none());
+    }
+
+    #[test]
+    fn lockout_without_wipe_keeps_the_key_across_reboot() {
+        let mut flash = MockFlash::new();
+        {
+            let mut h = Hsm::boot(MockEntropy::new(1), MockClock::new(), &mut flash);
+            call(
+                &mut h,
+                r#"{"hsm":{"init":{"mode":"prod","pin":"hunter2pw","maxRetries":1}}}"#,
+            );
+        }
+        assert_eq!(pin::tick(&mut flash).unwrap(), 1);
+        let mut h = Hsm::boot(MockEntropy::new(2), MockClock::new(), &mut flash);
+        let s = call(&mut h, r#"{"hsm":{"status":{}}}"#);
+        assert_eq!(s["hsm"]["status"]["state"], "lockedOut", "{s}");
+        assert_eq!(s["hsm"]["status"]["keyPresent"], true, "{s}");
     }
 
     #[test]
@@ -2952,7 +3132,13 @@ mod tests {
         // Rotation needs force, like any key replacement.
         let r = call(&mut h, r#"{"hsm":{"generateKey":{}}}"#);
         assert_eq!(r["hsm"]["error"]["code"], "ERR_KEY_EXISTS", "{r}");
+        // ...and, in production, the PIN again.
         let r = call(&mut h, r#"{"hsm":{"generateKey":{"force":true}}}"#);
+        assert_eq!(r["hsm"]["error"]["code"], "ERR_BAD_REQUEST", "{r}");
+        let r = call(
+            &mut h,
+            r#"{"hsm":{"generateKey":{"force":true,"pin":"correct horse"}}}"#,
+        );
         let ca_line = r["hsm"]["generateKey"]["publicKey"]
             .as_str()
             .unwrap()

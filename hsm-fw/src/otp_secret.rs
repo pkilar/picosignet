@@ -211,6 +211,8 @@ fn provision<E: EntropySource>(
     drbg.seed(entropy)?;
     let mut secret = Zeroizing::new([0u8; 32]);
     drbg.fill_bytes(&mut secret[..]);
+    // The generator could replay the secret; it is wiped again on drop.
+    drbg.ratchet();
     if degenerate(&secret) {
         return Err(HalError::Entropy);
     }

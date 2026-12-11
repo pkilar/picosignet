@@ -12,10 +12,15 @@
 # picosignet-bridge.service can BindTo the hardware — starting when the device
 # is plugged in and stopping when it is removed.
 #
+# ID_MM_DEVICE_IGNORE / ID_MM_PORT_IGNORE keep ModemManager from opening the
+# port and probing it with AT commands: each probe line would be answered as a
+# malformed request, and the probe races the bridge for the exclusive open.
+# This file sorts before ModemManager's own 77-mm-*.rules, which read the tags.
+#
 # sysfs exposes idVendor/idProduct as lowercase hex, so match "000a", not "000A".
 
-SUBSYSTEM=="tty", SUBSYSTEMS=="usb", ATTRS{idVendor}=="1209", ATTRS{idProduct}=="000a", TAG+="uaccess", TAG+="systemd", GROUP="uucp", MODE="0660", SYMLINK+="picosignet"
+SUBSYSTEM=="tty", SUBSYSTEMS=="usb", ATTRS{idVendor}=="1209", ATTRS{idProduct}=="000a", TAG+="uaccess", TAG+="systemd", GROUP="uucp", MODE="0660", SYMLINK+="picosignet", ENV{ID_MM_PORT_IGNORE}="1"
 
 # Also tag the raw USB device node (for tools that open the usb device directly,
 # e.g. picotool when the board is in application mode).
-SUBSYSTEM=="usb", ATTR{idVendor}=="1209", ATTR{idProduct}=="000a", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTR{idVendor}=="1209", ATTR{idProduct}=="000a", TAG+="uaccess", ENV{ID_MM_DEVICE_IGNORE}="1"

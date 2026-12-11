@@ -66,8 +66,9 @@ so only firmware signed with the project boot key ever runs (see
   the AEAD tag check (no faster oracle); each *online* guess costs a full
   Argon2id pass (m = 256 KiB, t = 23 by default: ≈1 s on-device, fixed at
   init). `factoryReset` and `rebootBootloader` require the same PIN once a
-  device is `prodLocked`/`prodReady`; forgotten-PIN recovery requires GPIO15
-  held low during reset. `lockedOut` accepts only that boot-latched physical
+  device is `prodLocked`/`prodReady`, and so does replacing the key with
+  `generateKey` (`force`) on an unlocked one; forgotten-PIN recovery requires
+  GPIO15 held low during reset. `lockedOut` accepts only that boot-latched physical
   recovery, never another PIN guess. USB possession alone cannot destroy the
   CA key or force the device into the USB bootloader.
 - **Online PIN brute force.** The retry counter is persisted *before* each
@@ -149,7 +150,10 @@ so only firmware signed with the project boot key ever runs (see
   reach, and a non-loopback `tcp:` listener is reachable from any host that
   can route to it. The bridge logs a startup warning for both but does not
   refuse them (vsock is the enclave contract); restrict them with the
-  hypervisor or a firewall. Management is off on every listener unless marked
+  hypervisor or a firewall. It warns again, more strongly, when such a
+  listener is marked `+mgmt`, or when a `+mgmt` unix socket is writable by
+  group or others: the protocol is plaintext, so PINs would cross that link in
+  the clear. Management is off on every listener unless marked
   `+mgmt`; the packaged management socket lives in the unit's 0750
   `RuntimeDirectory`, owned by the service's dynamic user, so in practice only
   root reaches it. Network clients see device failures only as
@@ -159,16 +163,24 @@ so only firmware signed with the project boot key ever runs (see
   already running" means our signed firmware — but a signing-key compromise or
   a firmware bug is still game over. Keep the boot key offline. To keep what
   a later memory disclosure could find small, PINs are wiped from the USB
-  packet, the request line and the parsed request once handled, and the
-  Argon2id working memory is wiped after each derivation.
+  packet, the request line and the parsed request once handled, the
+  Argon2id working memory is wiped after each derivation, and the DRBG is
+  re-keyed right after it produces the CA key, so a locked device does not
+  still hold that key in its generator state. The wiping is best effort, not
+  complete: a PIN written with JSON escapes passes through the decoder's
+  scratch buffer, a request that fails to parse after its PIN field drops
+  that field unwiped, the HKDF state behind each KEK derivation is freed
+  as it is, and the last USB packet stays in the controller's endpoint
+  buffer until the next one overwrites it.
 - **Possession of an unlocked/dev device.** Dev mode signs for whoever holds
-  it; that is its purpose. Production mode re-locks on USB reset/suspend and
-  when the host closes the serial port (DTR falling edge), so an unlock lasts
-  only while one process (normally the bridge) keeps the port open, and a
-  request half-sent by the previous opener is discarded. On a panic the
-  firmware re-applies the OTP page locks and resets the chip, so a
-  production device boots locked instead of halting with the key in RAM; a
-  panic during boot therefore shows up as a reset loop.
+  it; that is its purpose. Production mode re-locks on USB reset, suspend and
+  de-configuration, and when the host closes the serial port (DTR falling
+  edge), so an unlock lasts only while one process (normally the bridge) keeps
+  the port open, and a request half-sent by the previous opener is discarded.
+  On a panic or a processor fault the firmware re-applies the OTP page locks
+  and resets the chip, so a production device boots locked instead of halting
+  with the key in RAM; a panic during boot therefore shows up as a reset loop.
+  It also drops the key before rebooting into the USB bootloader.
 - **PIN-counter rollback by flash chip-off (bounded).** The retry counter
   lives in external flash; an attacker who desolders and rewrites it can reset
   the *online* attempt budget — but each attempt still costs a full Argon2id

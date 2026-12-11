@@ -44,6 +44,22 @@ func ParseBridgeSpec(spec string) (network, addr string, err error) {
 	}
 }
 
+// RemoteBridge reports whether spec names a TCP bridge on another host. The
+// bridge protocol is plaintext, so PINs sent to such a bridge cross the
+// network in the clear. A malformed spec reports false; DialBridge rejects it.
+func RemoteBridge(spec string) bool {
+	network, addr, err := ParseBridgeSpec(spec)
+	if err != nil || network != "tcp" {
+		return false
+	}
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil || host == "" || host == "localhost" {
+		return false
+	}
+	ip := net.ParseIP(host)
+	return ip == nil || !ip.IsLoopback()
+}
+
 // DialBridge returns a Conn for the bridge listener at spec. No connection is
 // made until the first RoundTrip.
 func DialBridge(spec string, timeout time.Duration) (*Bridge, error) {

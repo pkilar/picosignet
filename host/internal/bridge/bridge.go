@@ -16,6 +16,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -98,7 +99,7 @@ func Run(ctx context.Context, conn device.Conn, opts Options) error {
 			return fmt.Errorf("listen %q: %w", spec, err)
 		}
 		listeners = append(listeners, boundListener{Listener: l, allowMgmt: mgmt})
-		warnExposure(raw, l)
+		warnExposure(raw, l, mgmt)
 		if mgmt {
 			log.Printf("bridge: listening on %s (management commands allowed)", raw)
 		} else {
@@ -137,17 +138,44 @@ func Run(ctx context.Context, conn device.Conn, opts Options) error {
 
 // warnExposure logs a startup warning for listeners that reach beyond the
 // local host, since anyone who can connect can request certificates.
-func warnExposure(spec string, l net.Listener) {
-	switch a := l.Addr().(type) {
+func warnExposure(spec string, l net.Listener, mgmt bool) {
+	for _, w := range exposureWarnings(spec, l.Addr(), mgmt) {
+		log.Printf("bridge: WARNING: %s", w)
+	}
+}
+
+// exposureWarnings returns the warnings for one listener. A management
+// listener gets a second, stronger one when it is reachable by more than the
+// local administrator: its clients can lock, re-key or erase the device, and
+// they send PINs over it.
+func exposureWarnings(spec string, addr net.Addr, mgmt bool) []string {
+	var out []string
+	who := ""
+	switch a := addr.(type) {
 	case *net.TCPAddr:
 		if !a.IP.IsLoopback() {
-			log.Printf("bridge: WARNING: %s is not a loopback address; any host that can reach it can request certificates from the device", spec)
+			who = "any host that can reach it"
+			out = append(out, fmt.Sprintf("%s is not a loopback address; %s can request certificates from the device", spec, who))
+		}
+	case *net.UnixAddr:
+		if !mgmt {
+			break
+		}
+		// Connecting to a unix socket takes write permission on it. The
+		// packaged unit sets UMask=0077; a manual run inherits the caller's.
+		if fi, err := os.Stat(a.Name); err == nil && fi.Mode().Perm()&0o022 != 0 {
+			out = append(out, fmt.Sprintf("%s allows management commands and is writable by group or others (mode %04o); they can lock, re-key or factory-reset the device", spec, fi.Mode().Perm()))
 		}
 	default:
 		if strings.HasPrefix(spec, "vsock:") {
-			log.Printf("bridge: WARNING: %s is a vsock listener; on a hypervisor host every guest VM can connect and request certificates from the device", spec)
+			who = "every guest VM"
+			out = append(out, fmt.Sprintf("%s is a vsock listener; on a hypervisor host %s can connect and request certificates from the device", spec, who))
 		}
 	}
+	if mgmt && who != "" {
+		out = append(out, fmt.Sprintf("%s allows management commands: %s can lock, re-key or factory-reset the device, and PINs sent to it cross that link unencrypted; keep management on a unix socket", spec, who))
+	}
+	return out
 }
 
 type bridge struct {

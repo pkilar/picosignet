@@ -21,7 +21,7 @@ pkgbase = picosignet-git
 	source = picosignet-bridge.service
 	source = picosignet-bridge.conf
 	sha256sums = SKIP
-	sha256sums = 793497ba29ad91a70b3411cd597bf970fb4e822389c0fa3113c6ca5580ca87e5
+	sha256sums = 79eb63aa17ad71ef0d49d39810b343fa1f8452b21a188fb2ab9704a53f424814
 	sha256sums = 632163c15aeb246a6584bc1d397040c000fe5d044132452ee670907101b806cc
 	sha256sums = 334a71145e406ffd2c01a2dff89a7b0673d3ebc92c445a5a8ee12da23d17f101
 
