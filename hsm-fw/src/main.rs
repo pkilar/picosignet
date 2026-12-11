@@ -62,6 +62,11 @@ static HEAP: Heap = Heap::empty();
 
 const HEAP_SIZE: usize = 384 * 1024;
 
+/// Free heap in bytes, for `status.heapFreeBytes` and the metrics.
+pub(crate) fn heap_free() -> usize {
+    HEAP.free()
+}
+
 /// RP2350 boot block: the bootrom scans the first 4 KiB of flash for this
 /// IMAGE_DEF (placed by memory.x right after the vector table) to identify a
 /// bootable Arm Secure executable. `picotool seal --sign` extends the block

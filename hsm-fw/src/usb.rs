@@ -272,6 +272,7 @@ async fn session<'c, 't, 'f, 'l>(
                         hsm.relock_on_transport_reset();
                     }
                     led.busy().await;
+                    hsm.set_heap_free(crate::heap_free() as u64);
                     let resp = hsm.process_line(&line);
                     led.set_state(hsm.state()).await;
                     // Consume the request before the write: if the ack cannot
