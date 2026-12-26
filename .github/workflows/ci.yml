@@ -25,6 +25,12 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --exclude hsm-fw --all-targets -- -D warnings
       - run: cargo test
+      # Without legacy-v2-records, version 2 (unauthenticated) flash records
+      # are not read at all.
+      - name: hsm-core without legacy-v2-records
+        run: |
+          cargo clippy -p hsm-core --all-targets --no-default-features -- -D warnings
+          cargo test -p hsm-core --no-default-features
       - run: bash tests/golden/verify_golden.sh
 
   # The device is 32-bit (usize = u32), so arithmetic on wire lengths can
@@ -59,6 +65,22 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy -p hsm-fw --target thumbv8m.main-none-eabihf -- -D warnings
       - run: cargo build -p hsm-fw --target thumbv8m.main-none-eabihf --release
+      # The build for a fleet with no version 2 flash records left.
+      - run: cargo clippy -p hsm-fw --target thumbv8m.main-none-eabihf --no-default-features -- -D warnings
+
+  # The firmware's USB session logic (hsm-fw/src/usb.rs) run on the host over
+  # a scripted USB controller: relock on port close, reopen, suspend and reset,
+  # and what reaches the next opener of the port.
+  usb-session:
+    name: firmware USB session (host scenarios)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tests/usb-session
+      - run: bash tests/usb-session/run.sh
 
   go-host:
     name: go host (vet, test)
@@ -88,6 +110,16 @@ jobs:
           cache-dependency-path: tests/differential/go.sum
       - working-directory: tests/differential
         run: go test ./...
+
+  # The provisioning script burns fuses that cannot be restored; its tests run
+  # it against a stub picotool only. shellcheck and jq come with the runner.
+  provision-script:
+    name: provisioning script (shellcheck, stub tests)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - run: shellcheck scripts/provision_production.sh tests/provision/*.sh
+      - run: bash tests/provision/run.sh
 
   # Fails on any RustSec vulnerability and on any unmaintained/unsound/yanked
   # warning that is not listed (with a reason) in .cargo/audit.toml. Installed

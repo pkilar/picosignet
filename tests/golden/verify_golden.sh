@@ -46,11 +46,14 @@ print(json.loads(last)["signSshKey"]["signed_key"])
 echo "$cert" > "$tmp/cert.pub"
 
 echo "golden: ssh-keygen -L output:"
-info="$(ssh-keygen -L -f "$tmp/cert.pub")"
-echo "$info" | sed 's/^/    /'
+# UTC, so the validity window below can be compared as text.
+info="$(TZ=UTC ssh-keygen -L -f "$tmp/cert.pub")"
+while IFS= read -r line; do echo "    $line"; done <<<"$info"
 
 fail=0
-check() { if echo "$info" | grep -q "$1"; then echo "  ok: $2"; else echo "  FAIL: $2 (missing: $1)"; fail=1; fi; }
+# grep reads a here-string: in a pipe, grep -q leaving early can fail the
+# pipeline under pipefail and report a line that is there as missing.
+check() { if grep -q "$1" <<<"$info"; then echo "  ok: $2"; else echo "  FAIL: $2 (missing: $1)"; fail=1; fi; }
 
 check 'user certificate' 'type is user certificate'
 # ssh-keygen verifies the CA signature while parsing the certificate, so
@@ -59,15 +62,20 @@ check 'using ecdsa-sha2-nistp384' 'CA key is ECDSA P-384'
 check 'Key ID: "golden-key-id"' 'key id'
 check 'force-command /usr/bin/true' 'critical option force-command'
 check 'permit-pty' 'extension permit-pty'
-# Validity window: from = fixed_time-300, to = fixed_time + 8h. Compare in UTC.
+# Validity window: from = fixed_time-300, to = fixed_time + 8h (GNU date).
 from_utc="$(date -u -d "@$((fixed_time-300))" '+%Y-%m-%dT%H:%M:%S' 2>/dev/null || true)"
 to_utc="$(date -u -d "@$((fixed_time+validity_hours*3600))" '+%Y-%m-%dT%H:%M:%S' 2>/dev/null || true)"
-# ssh-keygen prints local time; assert the principals and parse succeeded, and
-# (if GNU date is present) that the duration spans 8h+300s.
-echo "  info: expected validity ~ [$from_utc .. $to_utc] UTC"
-echo "alice ops" | tr ' ' '\n' | while read -r p; do
-  check "                $p" "principal $p" || true
-done
+if [ -n "$from_utc" ]; then
+  check "Valid: from $from_utc to $to_utc\$" 'validity window'
+fi
+# The whole principal list, so that a missing, extra or altered name all fail.
+principals="$(echo "$info" | sed -n '/^ *Principals:/,/^ *Critical Options:/{//!p;}' | sed 's/^ *//')"
+if [ "$principals" = $'alice\nops' ]; then
+  echo "  ok: principals are exactly alice, ops"
+else
+  echo "  FAIL: principals are [${principals//$'\n'/, }], want [alice, ops]"
+  fail=1
+fi
 
 if [ "$fail" -ne 0 ]; then
   echo "golden: FAILED"
