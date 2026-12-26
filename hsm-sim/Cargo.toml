@@ -8,8 +8,12 @@ repository.workspace = true
 description = "Host simulator: runs hsm-core against an in-memory HAL over stdin/stdout newline JSON."
 
 [dependencies]
-hsm-core = { path = "../hsm-core", features = ["std"] }
+hsm-core = { path = "../hsm-core", default-features = false, features = ["std"] }
 serde_json.workspace = true
+
+[features]
+default = ["legacy-v2-records"]
+legacy-v2-records = ["hsm-core/legacy-v2-records"]
 
 [[bin]]
 name = "hsm-sim"

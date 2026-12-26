@@ -34,14 +34,22 @@ fn unit_map(u: &str) -> Option<u64> {
     })
 }
 
+/// Most bytes of a request's own text that an error message repeats.
+pub(crate) const ECHO_MAX: usize = 64;
+
 /// Go's `time.quote` (== `strconv.Quote` for our purposes): a double-quoted
 /// rendering with `"`/`\` escaped and any byte outside `0x20..=0x7f` emitted
 /// as `\xHH`. Shared with [`crate::validate`] so every `%q`-style rendering
 /// in an error message byte-matches cerberus, not just duration errors.
+///
+/// Unlike Go, only the first [`ECHO_MAX`] bytes are quoted, and `...` follows
+/// the closing quote of a cut string: escaping expands a byte up to fourfold,
+/// and the reply has to fit in the device's memory and the host's line buffer.
 pub(crate) fn quote(s: &str) -> String {
-    let mut buf = String::with_capacity(s.len() + 2);
+    let shown = &s.as_bytes()[..s.len().min(ECHO_MAX)];
+    let mut buf = String::with_capacity(shown.len() + 2);
     buf.push('"');
-    for &b in s.as_bytes() {
+    for &b in shown {
         if b == b'"' || b == b'\\' {
             buf.push('\\');
             buf.push(b as char);
@@ -56,6 +64,9 @@ pub(crate) fn quote(s: &str) -> String {
         }
     }
     buf.push('"');
+    if shown.len() < s.len() {
+        buf.push_str("...");
+    }
     buf
 }
 
@@ -418,5 +429,118 @@ mod tests {
         assert_eq!(format_duration(1), "1ns");
         assert_eq!(format_duration(1_000), "1\u{00b5}s");
         assert_eq!(format_duration(1_000_000), "1ms");
+    }
+
+    // Breaks if an overflow check is dropped or becomes off by one, the sign or
+    // unit scan changes, or the port diverges from time.ParseDuration.
+    #[test]
+    fn overflow_boundaries_and_malformed_input_match_go() {
+        const MAX: i64 = i64::MAX;
+        for (s, want) in [
+            ("2562047h47m16.854775807s", MAX),
+            ("-2562047h47m16.854775807s", -MAX),
+            ("-2562047h47m16.854775808s", i64::MIN),
+            ("+1h", 3_600_000_000_000),
+            ("01h", 3_600_000_000_000),
+            ("00000000000000000000001ns", 1),
+            ("1.ns", 1),
+            ("-.5s", -500_000_000),
+            ("0.000000000000000000000000000001h", 0),
+            ("0h0m0s", 0),
+            // Go accumulates in a uint64, so two halves of 2^63 wrap to zero.
+            ("9223372036854775808ns9223372036854775808ns", 0),
+        ] {
+            assert_eq!(parse_duration(s), Ok(want), "{s:?}");
+        }
+        for s in [
+            "9223372036854775808ns",
+            "-9223372036854775809ns",
+            "2562047h47m16.854775808s",
+            "-2562047h47m16.854775809s",
+            "2562048h",
+            "9223372036854775810ns",
+            "99999999999999999999s",
+            "9223372036854775807h",
+            "9223372036854775807ns1ns",
+            "+",
+            "--1h",
+            "+-1h",
+            " 1h",
+        ] {
+            let e = parse_duration(s).unwrap_err();
+            assert!(e.starts_with("time: invalid duration "), "{s:?}: {e}");
+        }
+        for s in ["1.", "00", "1..5s", "1.2.3s", "-1"] {
+            let e = parse_duration(s).unwrap_err();
+            assert!(e.starts_with("time: missing unit "), "{s:?}: {e}");
+        }
+        for (s, unit) in [
+            ("1h ", "h "),
+            ("1h\n", "h\\x0a"),
+            ("1hh", "hh"),
+            ("1H", "H"),
+            ("1e3s", "e"),
+            ("1,5s", ","),
+            ("1h-1m", "h-"),
+        ] {
+            let e = parse_duration(s).unwrap_err();
+            let want = format!("time: unknown unit \"{unit}");
+            assert!(e.starts_with(&want), "{s:?}: {e}");
+        }
+    }
+
+    // Breaks if any input can make the parser panic, for example by slicing
+    // inside a multi-byte character or by unchecked arithmetic.
+    #[test]
+    fn random_input_never_panics_and_parsed_values_round_trip() {
+        const PARTS: [&str; 16] = [
+            "0",
+            "1",
+            "9",
+            "9223372036854775807",
+            ".",
+            "-",
+            "+",
+            "h",
+            "m",
+            "s",
+            "n",
+            "\u{00b5}",
+            "\u{03bc}",
+            "\u{e9}",
+            " ",
+            "\0",
+        ];
+        let mut state = 0xD1B5_4A32_D192_ED03u64;
+        let mut below = move |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        let mut parsed = 0;
+        for _ in 0..20_000 {
+            let s: String = (0..below(10)).map(|_| PARTS[below(PARTS.len())]).collect();
+            if let Ok(d) = parse_duration(&s) {
+                parsed += 1;
+                assert_eq!(parse_duration(&format_duration(d)), Ok(d), "{s:?}");
+            }
+        }
+        assert!(parsed > 100, "{parsed}");
+    }
+
+    #[test]
+    fn quote_cuts_long_input_and_says_so() {
+        let at = "a".repeat(ECHO_MAX);
+        assert_eq!(quote(&at), format!("\"{at}\""));
+        assert_eq!(quote(&format!("{at}b")), format!("\"{at}\"..."));
+        // Cut by bytes: a character split at the limit shows its first byte.
+        let split = format!("{}\u{e9}", "a".repeat(ECHO_MAX - 1));
+        assert_eq!(
+            quote(&split),
+            format!("\"{}\\xc3\"...", "a".repeat(ECHO_MAX - 1))
+        );
+        // The longest it can get.
+        assert_eq!(quote(&"\u{80}".repeat(9000)).len(), 4 * ECHO_MAX + 5);
     }
 }

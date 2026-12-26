@@ -28,6 +28,16 @@ pub struct MockFlash {
     /// Region whose programs report success but change nothing, like a NOR
     /// chip whose block-protect bits cover the sector.
     silent_program_drop: Option<Region>,
+    /// Reads, and erases plus programs, performed so far.
+    reads: usize,
+    writes: usize,
+    /// Reads left to succeed before one fails.
+    read_countdown: Option<usize>,
+    /// Erases and programs left to succeed before one fails, and whether
+    /// every later one fails as well.
+    write_countdown: Option<(usize, bool)>,
+    /// A lasting write fault has fired.
+    write_dead: bool,
 }
 
 /// Fixed mock OTP device secret (32 bytes). Deterministic so golden and
@@ -56,6 +66,64 @@ impl MockFlash {
             erase_fault: false,
             read_fault: None,
             silent_program_drop: None,
+            reads: 0,
+            writes: 0,
+            read_countdown: None,
+            write_countdown: None,
+            write_dead: false,
+        }
+    }
+
+    /// Test helper: the reads performed so far.
+    pub fn read_ops(&self) -> usize {
+        self.reads
+    }
+
+    /// Test helper: the erases and programs performed so far.
+    pub fn write_ops(&self) -> usize {
+        self.writes
+    }
+
+    /// Test helper: let `n` more reads succeed, then fail one.
+    pub fn fail_read_after(&mut self, n: usize) {
+        self.read_countdown = Some(n);
+    }
+
+    /// Test helper: let `n` more erases or programs succeed, then fail one. The
+    /// failing erase changes nothing; the failing program writes only the first
+    /// half of its page. With `lasting`, every later erase and program fails
+    /// too and changes nothing, as after a power cut.
+    pub fn fail_write_after(&mut self, n: usize, lasting: bool) {
+        self.write_countdown = Some((n, lasting));
+        self.write_dead = false;
+    }
+
+    /// Test helper: drop the faults set by [`Self::fail_read_after`] and
+    /// [`Self::fail_write_after`].
+    pub fn clear_op_faults(&mut self) {
+        self.read_countdown = None;
+        self.write_countdown = None;
+        self.write_dead = false;
+    }
+
+    /// Count one erase or program. `Some(torn)` if it is to fail, `torn`
+    /// marking the one that was under way when the fault struck.
+    fn write_fault(&mut self) -> Option<bool> {
+        self.writes += 1;
+        if self.write_dead {
+            return Some(false);
+        }
+        match self.write_countdown {
+            Some((0, lasting)) => {
+                self.write_countdown = None;
+                self.write_dead = lasting;
+                Some(true)
+            }
+            Some((n, lasting)) => {
+                self.write_countdown = Some((n - 1, lasting));
+                None
+            }
+            None => None,
         }
     }
 
@@ -193,7 +261,10 @@ impl MockFlash {
 
 impl FlashStore for MockFlash {
     fn read(&mut self, region: Region, buf: &mut [u8]) -> Result<(), HalError> {
-        if self.read_fault == Some(region) {
+        self.reads += 1;
+        let countdown = self.read_countdown;
+        self.read_countdown = countdown.and_then(|n| n.checked_sub(1));
+        if self.read_fault == Some(region) || countdown == Some(0) {
             return Err(HalError::Flash);
         }
         let src = self.region(region);
@@ -205,7 +276,7 @@ impl FlashStore for MockFlash {
     }
 
     fn erase(&mut self, region: Region) -> Result<(), HalError> {
-        if self.erase_fault {
+        if self.write_fault().is_some() || self.erase_fault {
             return Err(HalError::Flash);
         }
         self.region_mut(region).fill(0xFF);
@@ -213,17 +284,28 @@ impl FlashStore for MockFlash {
     }
 
     fn program(&mut self, region: Region, offset: usize, page: &[u8]) -> Result<(), HalError> {
-        if self.silent_program_drop == Some(region) {
+        let fault = self.write_fault();
+        if fault == Some(false) {
+            return Err(HalError::Flash);
+        }
+        if fault.is_none() && self.silent_program_drop == Some(region) {
             return Ok(());
         }
         let sector = self.region_mut(region);
         if offset + page.len() > SECTOR_LEN {
             return Err(HalError::OutOfRange);
         }
+        let page = match fault {
+            Some(_) => &page[..page.len() / 2],
+            None => page,
+        };
         // NOR program can only clear bits (AND), matching real hardware. The
         // PIN counter relies on this; record writes erase first so it is moot.
         for (i, &b) in page.iter().enumerate() {
             sector[offset + i] &= b;
+        }
+        if fault.is_some() {
+            return Err(HalError::Flash);
         }
         Ok(())
     }

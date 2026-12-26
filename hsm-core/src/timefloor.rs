@@ -24,6 +24,10 @@
 //!
 //! # Persistence
 //!
+//! A floor read from a version 2 record is never written back as a new record
+//! until the migration ([`TimeFloor::migrate`]): uptime still goes into its
+//! tick log, and an absorbed gap is held in RAM only.
+//!
 //! The floor and remaining allowance are an A/B record
 //! ([`TIME_FLOOR`]) in page 0 of `TIME_A`/`TIME_B`. The rest of the record's
 //! sector is a bit-clear tick log, like the PIN counter: each byte that has
@@ -38,7 +42,7 @@
 
 use crate::clock::MAX_DRIFT_SECS;
 use crate::hal::{FlashStore, HalError, Monotonic, Region, PAGE_LEN, SECTOR_LEN};
-use crate::storage::{record_len, TIME_FLOOR};
+use crate::storage::{record_len, RecordKey, ReplaceError, Stored, TIME_FLOOR};
 
 /// Seconds of measured uptime that one tick byte records.
 pub const TICK_SECS: u64 = 60;
@@ -75,17 +79,27 @@ pub struct TimeFloor {
     ticks: usize,
     /// Monotonic time (µs) at which `persisted()` was the exact floor.
     synced_mono_us: u64,
+    /// The record is a version 2 one.
+    legacy: bool,
+    /// Absorbed seconds held in RAM only (a legacy floor).
+    ahead: u64,
+    /// The floor from which `record_allowance` refills.
+    allowance_since: i64,
 }
 
 impl TimeFloor {
     /// Load the floor at boot. `Ok(None)` means no floor was ever set (both
     /// copies erased). A record that exists but cannot be read or decoded is
     /// an error, so the caller can fail closed.
-    pub fn load<F: FlashStore, M: Monotonic>(f: &mut F, m: &M) -> Result<Option<Self>, HalError> {
-        let Some((region, payload)) = TIME_FLOOR.read_latest_fail_closed_located(f)? else {
+    pub fn load<F: FlashStore, M: Monotonic>(
+        f: &mut F,
+        m: &M,
+        key: &RecordKey,
+    ) -> Result<Option<Self>, HalError> {
+        let Some((region, payload)) = TIME_FLOOR.read_latest_fail_closed_located(f, key)? else {
             return Ok(None);
         };
-        let (record_floor, record_allowance) = decode(&payload).ok_or(HalError::Flash)?;
+        let (record_floor, record_allowance) = decode(payload.content()).ok_or(HalError::Flash)?;
         let ticks = count_ticks(f, region)?;
         Ok(Some(TimeFloor {
             record_floor,
@@ -93,6 +107,9 @@ impl TimeFloor {
             region,
             ticks,
             synced_mono_us: m.now_micros(),
+            legacy: matches!(payload, Stored::Legacy(_)),
+            ahead: 0,
+            allowance_since: record_floor,
         }))
     }
 
@@ -101,27 +118,57 @@ impl TimeFloor {
     pub fn store<F: FlashStore, M: Monotonic>(
         f: &mut F,
         m: &M,
+        key: &RecordKey,
         floor: i64,
         allowance: u64,
     ) -> Result<Self, HalError> {
-        Self::store_synced(f, floor, allowance, m.now_micros())
+        Self::store_synced(f, key, floor, allowance, m.now_micros())
     }
 
     fn store_synced<F: FlashStore>(
         f: &mut F,
+        key: &RecordKey,
         floor: i64,
         allowance: u64,
         synced_mono_us: u64,
     ) -> Result<Self, HalError> {
         let allowance = allowance.min(MAX_ALLOWANCE_SECS);
-        let region = TIME_FLOOR.write_located(f, &encode(floor, allowance))?;
+        let region = TIME_FLOOR.write_located(f, key, &encode(floor, allowance))?;
         Ok(TimeFloor {
             record_floor: floor,
             record_allowance: allowance,
             region,
             ticks: 0,
             synced_mono_us,
+            legacy: false,
+            ahead: 0,
+            allowance_since: floor,
         })
+    }
+
+    /// Whether the floor was read from a version 2 record.
+    pub fn is_legacy(&self) -> bool {
+        self.legacy
+    }
+
+    /// Move a legacy floor to what [`Self::absorb`] returned, in RAM only.
+    pub fn hold<M: Monotonic>(&mut self, m: &M, floor: i64, allowance: u64) {
+        let gained = u64::try_from(floor.saturating_sub(self.now(m))).unwrap_or(0);
+        self.ahead = self.ahead.saturating_add(gained);
+        self.record_allowance = allowance;
+        self.allowance_since = floor;
+    }
+
+    /// Store the floor as it is now in both copies, leaving no older record.
+    /// `self` is not updated: [`Self::load`] again.
+    pub fn migrate<F: FlashStore, M: Monotonic>(
+        &self,
+        f: &mut F,
+        m: &M,
+        key: &RecordKey,
+    ) -> Result<(), ReplaceError> {
+        let floor = self.now(m);
+        TIME_FLOOR.replace(f, key, &encode(floor, self.allowance_at(floor)))
     }
 
     /// The floor a reboot right now would load.
@@ -132,13 +179,13 @@ impl TimeFloor {
     /// The floor now: the persisted floor plus uptime not yet saved.
     pub fn now<M: Monotonic>(&self, m: &M) -> i64 {
         let unsaved = m.now_micros().saturating_sub(self.synced_mono_us) / 1_000_000;
-        add_secs(self.persisted(), unsaved)
+        add_secs(add_secs(self.persisted(), self.ahead), unsaved)
     }
 
     /// The allowance available once the floor has reached `floor`. It grows
     /// with the uptime measured since the record was written.
     fn allowance_at(&self, floor: i64) -> u64 {
-        let measured = u64::try_from(floor.saturating_sub(self.record_floor)).unwrap_or(0);
+        let measured = u64::try_from(floor.saturating_sub(self.allowance_since)).unwrap_or(0);
         let earned = measured.saturating_mul(MAX_ALLOWANCE_SECS) / ALLOWANCE_REFILL_SECS;
         self.record_allowance
             .saturating_add(earned)
@@ -169,9 +216,15 @@ impl TimeFloor {
         &mut self,
         f: &mut F,
         m: &M,
+        key: &RecordKey,
     ) -> Result<(), HalError> {
         let elapsed = m.now_micros().saturating_sub(self.synced_mono_us);
-        let due = usize::try_from(elapsed / TICK_US).unwrap_or(usize::MAX);
+        let mut due = usize::try_from(elapsed / TICK_US).unwrap_or(usize::MAX);
+        // A legacy floor gets no new record: what its log cannot hold stays
+        // unsaved.
+        if self.legacy {
+            due = due.min(MAX_TICKS - self.ticks);
+        }
         if due == 0 {
             return Ok(());
         }
@@ -183,7 +236,7 @@ impl TimeFloor {
             // The log is full: start a new record holding the progress so far.
             let floor = add_secs(self.persisted(), (due as u64).saturating_mul(TICK_SECS));
             let allowance = self.allowance_at(floor);
-            *self = Self::store_synced(f, floor, allowance, synced_after)?;
+            *self = Self::store_synced(f, key, floor, allowance, synced_after)?;
             return Ok(());
         }
 
@@ -264,33 +317,39 @@ fn program_ticks<F: FlashStore>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::mock_key;
     use crate::testhal::{MockClock, MockFlash};
 
     const T0: i64 = 1_700_000_000;
 
     fn reload(f: &mut MockFlash) -> TimeFloor {
-        TimeFloor::load(f, &MockClock::new()).unwrap().unwrap()
+        TimeFloor::load(f, &MockClock::new(), &mock_key())
+            .unwrap()
+            .unwrap()
     }
 
     #[test]
     fn erased_flash_has_no_floor() {
         let mut f = MockFlash::new();
-        assert_eq!(TimeFloor::load(&mut f, &MockClock::new()), Ok(None));
+        assert_eq!(
+            TimeFloor::load(&mut f, &MockClock::new(), &mock_key()),
+            Ok(None)
+        );
     }
 
     #[test]
     fn floor_follows_saved_uptime_across_reboots() {
         let mut f = MockFlash::new();
         let mut m = MockClock::new();
-        let mut tf = TimeFloor::store(&mut f, &m, T0, 0).unwrap();
+        let mut tf = TimeFloor::store(&mut f, &m, &mock_key(), T0, 0).unwrap();
         m.advance_secs(125);
         assert_eq!(tf.now(&m), T0 + 125);
-        tf.save_uptime(&mut f, &m).unwrap();
+        tf.save_uptime(&mut f, &m, &mock_key()).unwrap();
         // Two whole ticks reached flash; the 5 s remainder did not.
         assert_eq!(reload(&mut f).now(&MockClock::new()), T0 + 120);
         assert_eq!(tf.now(&m), T0 + 125);
         m.advance_secs(55);
-        tf.save_uptime(&mut f, &m).unwrap();
+        tf.save_uptime(&mut f, &m, &mock_key()).unwrap();
         assert_eq!(reload(&mut f).now(&MockClock::new()), T0 + 180);
     }
 
@@ -298,17 +357,17 @@ mod tests {
     fn ticks_fill_pages_and_roll_into_a_new_record() {
         let mut f = MockFlash::new();
         let mut m = MockClock::new();
-        let mut tf = TimeFloor::store(&mut f, &m, T0, 0).unwrap();
+        let mut tf = TimeFloor::store(&mut f, &m, &mock_key(), T0, 0).unwrap();
         let first_region = tf.region;
         // Save once per minute across a page boundary.
         for minute in 1..=300 {
             m.advance_secs(TICK_SECS);
-            tf.save_uptime(&mut f, &m).unwrap();
+            tf.save_uptime(&mut f, &m, &mock_key()).unwrap();
             assert_eq!(reload(&mut f).now(&MockClock::new()), T0 + minute * 60);
         }
         // One long gap that overflows the log moves to the other copy.
         m.advance_secs(MAX_TICKS as u64 * TICK_SECS);
-        tf.save_uptime(&mut f, &m).unwrap();
+        tf.save_uptime(&mut f, &m, &mock_key()).unwrap();
         assert_ne!(tf.region, first_region);
         let expected = T0 + (300 + MAX_TICKS as i64) * 60;
         assert_eq!(reload(&mut f).now(&MockClock::new()), expected);
@@ -319,7 +378,7 @@ mod tests {
     fn allowance_refills_with_uptime_and_caps() {
         let mut f = MockFlash::new();
         let mut m = MockClock::new();
-        let tf = TimeFloor::store(&mut f, &m, T0, 0).unwrap();
+        let tf = TimeFloor::store(&mut f, &m, &mock_key(), T0, 0).unwrap();
         // Nothing to absorb from an empty allowance.
         assert_eq!(tf.absorb(&m, T0 + 600), None);
         m.advance_secs(ALLOWANCE_REFILL_SECS / 2);
@@ -335,7 +394,7 @@ mod tests {
     fn small_or_backward_gaps_are_not_absorbed() {
         let mut f = MockFlash::new();
         let m = MockClock::new();
-        let tf = TimeFloor::store(&mut f, &m, T0, MAX_ALLOWANCE_SECS).unwrap();
+        let tf = TimeFloor::store(&mut f, &m, &mock_key(), T0, MAX_ALLOWANCE_SECS).unwrap();
         assert_eq!(tf.absorb(&m, T0 - 300), None);
         assert_eq!(tf.absorb(&m, T0), None);
         assert_eq!(tf.absorb(&m, T0 + MIN_ABSORB_SECS as i64 - 1), None);
@@ -351,7 +410,9 @@ mod tests {
     #[test]
     fn legacy_record_loads_with_full_allowance() {
         let mut f = MockFlash::new();
-        TIME_FLOOR.write(&mut f, &T0.to_be_bytes()).unwrap();
+        TIME_FLOOR
+            .write(&mut f, &mock_key(), &T0.to_be_bytes())
+            .unwrap();
         let tf = reload(&mut f);
         assert_eq!(tf.now(&MockClock::new()), T0);
         assert_eq!(tf.absorb(&MockClock::new(), T0 + 5000), Some((T0 + 900, 0)));
@@ -360,9 +421,9 @@ mod tests {
     #[test]
     fn malformed_record_is_an_error() {
         let mut f = MockFlash::new();
-        TIME_FLOOR.write(&mut f, b"short").unwrap();
+        TIME_FLOOR.write(&mut f, &mock_key(), b"short").unwrap();
         assert_eq!(
-            TimeFloor::load(&mut f, &MockClock::new()),
+            TimeFloor::load(&mut f, &MockClock::new(), &mock_key()),
             Err(HalError::Flash)
         );
     }
@@ -371,15 +432,106 @@ mod tests {
     fn lost_tick_is_reported_and_retried() {
         let mut f = MockFlash::new();
         let mut m = MockClock::new();
-        let mut tf = TimeFloor::store(&mut f, &m, T0, 0).unwrap();
+        let mut tf = TimeFloor::store(&mut f, &m, &mock_key(), T0, 0).unwrap();
         f.set_silent_program_drop(Some(tf.region));
         m.advance_secs(120);
-        assert_eq!(tf.save_uptime(&mut f, &m), Err(HalError::Flash));
+        assert_eq!(
+            tf.save_uptime(&mut f, &m, &mock_key()),
+            Err(HalError::Flash)
+        );
         // Nothing reached flash, and RAM does not pretend it did.
         assert_eq!(reload(&mut f).now(&MockClock::new()), T0);
         assert_eq!(tf.now(&m), T0 + 120);
         f.set_silent_program_drop(None);
-        tf.save_uptime(&mut f, &m).unwrap();
+        tf.save_uptime(&mut f, &m, &mock_key()).unwrap();
         assert_eq!(reload(&mut f).now(&MockClock::new()), T0 + 120);
+    }
+
+    // Breaks if the refill rounds up, or MIN_ABSORB_SECS is compared with the
+    // gap instead of with what can be absorbed.
+    #[test]
+    fn allowance_refill_rounds_down_to_whole_seconds() {
+        let mut f = MockFlash::new();
+        let per_second = ALLOWANCE_REFILL_SECS / MAX_ALLOWANCE_SECS;
+        let needed = MIN_ABSORB_SECS * per_second;
+        assert_eq!(needed, 5760);
+        let mut m = MockClock::new();
+        let tf = TimeFloor::store(&mut f, &m, &mock_key(), T0, 0).unwrap();
+        m.advance_secs(needed - 1);
+        // 59 s earned: a large gap, but less than the smallest absorption.
+        assert_eq!(tf.absorb(&m, T0 + 100_000), None);
+        m.advance_secs(1);
+        let floor = T0 + needed as i64;
+        assert_eq!(
+            tf.absorb(&m, floor + 100_000),
+            Some((floor + MIN_ABSORB_SECS as i64, 0))
+        );
+    }
+
+    // Breaks if a new record after a full tick log drops the floor or the
+    // earned allowance, or if storing an absorbed floor refunds what it used.
+    #[test]
+    fn rollover_keeps_floor_and_allowance_and_absorbing_spends_it() {
+        let mut f = MockFlash::new();
+        let mut m = MockClock::new();
+        let mut tf = TimeFloor::store(&mut f, &m, &mock_key(), T0, 0).unwrap();
+        let uptime = (MAX_TICKS as u64 + 1) * TICK_SECS;
+        m.advance_secs(uptime);
+        tf.save_uptime(&mut f, &m, &mock_key()).unwrap();
+        let floor = T0 + uptime as i64;
+        let loaded = reload(&mut f);
+        assert_eq!(loaded.now(&MockClock::new()), floor);
+        assert_eq!(loaded.record_allowance, MAX_ALLOWANCE_SECS);
+
+        let (new_floor, left) = tf.absorb(&m, floor + 600).unwrap();
+        assert_eq!((new_floor, left), (floor + 600, MAX_ALLOWANCE_SECS - 600));
+        let tf = TimeFloor::store(&mut f, &m, &mock_key(), new_floor, left).unwrap();
+        assert_eq!(
+            tf.absorb(&m, new_floor + 5000),
+            Some((new_floor + 300, 0)),
+            "only what was left"
+        );
+    }
+
+    // Breaks if a record written after the highest sequence number loses to it,
+    // or its tick log is looked for in the wrong copy.
+    #[test]
+    fn the_floor_and_its_ticks_survive_the_sequence_wrap() {
+        let mut f = MockFlash::new();
+        let mut m = MockClock::new();
+        crate::storage::plant_record(&mut f, Region::TimeA, u32::MAX, &encode(T0, 0));
+        let mut tf = TimeFloor::store(&mut f, &m, &mock_key(), T0 + 10, 0).unwrap();
+        assert_eq!(reload(&mut f).now(&MockClock::new()), T0 + 10);
+        m.advance_secs(TICK_SECS);
+        tf.save_uptime(&mut f, &m, &mock_key()).unwrap();
+        assert_eq!(reload(&mut f).now(&MockClock::new()), T0 + 70);
+        TimeFloor::store(&mut f, &m, &mock_key(), T0 + 100, 0).unwrap();
+        assert_eq!(reload(&mut f).now(&MockClock::new()), T0 + 100);
+    }
+
+    // Breaks if any floor or allowance arithmetic wraps or panics instead of
+    // saturating, or a stored allowance above the cap is believed.
+    #[test]
+    fn arithmetic_saturates_at_the_extremes_and_the_allowance_stays_capped() {
+        let mut f = MockFlash::new();
+        let mut m = MockClock::new();
+        let mut tf = TimeFloor::store(&mut f, &m, &mock_key(), i64::MAX - 10, u64::MAX).unwrap();
+        assert_eq!(tf.record_allowance, MAX_ALLOWANCE_SECS);
+        m.advance_secs(120);
+        assert_eq!(tf.now(&m), i64::MAX);
+        tf.save_uptime(&mut f, &m, &mock_key()).unwrap();
+        assert_eq!(reload(&mut f).now(&MockClock::new()), i64::MAX);
+        assert_eq!(tf.absorb(&m, i64::MIN), None);
+        assert_eq!(tf.absorb(&m, i64::MAX), None);
+
+        let tf = TimeFloor::store(&mut f, &m, &mock_key(), i64::MIN, MAX_ALLOWANCE_SECS).unwrap();
+        assert_eq!(tf.absorb(&m, i64::MAX), Some((i64::MIN + 900, 0)));
+        assert_eq!(tf.absorb(&m, i64::MIN), None);
+
+        let mut raw = [0xFFu8; PAYLOAD_LEN];
+        raw[..8].copy_from_slice(&T0.to_be_bytes());
+        let mut f = MockFlash::new();
+        TIME_FLOOR.write(&mut f, &mock_key(), &raw).unwrap();
+        assert_eq!(reload(&mut f).record_allowance, MAX_ALLOWANCE_SECS);
     }
 }

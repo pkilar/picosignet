@@ -409,4 +409,22 @@ mod tests {
         d.fill_bytes(&mut after);
         assert_ne!(before, after);
     }
+
+    // Breaks if mix_host sets seeded: hsm.addEntropy needs no PIN and must not
+    // stand in for a health-checked TRNG sample.
+    #[test]
+    fn host_entropy_never_marks_the_generator_seeded() {
+        let mut d = Drbg::new();
+        for _ in 0..4 {
+            d.mix_host(&[0xA5; 1024]);
+        }
+        assert!(!d.is_seeded());
+        // Nor can a reseed with a dead source.
+        let mut dead = FlakySource {
+            bad: MAX_HEALTH_RETRIES,
+            inner: MockEntropy::new(3),
+        };
+        assert_eq!(d.reseed(&mut dead), Err(HalError::Entropy));
+        assert!(!d.is_seeded());
+    }
 }

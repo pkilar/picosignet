@@ -60,3 +60,26 @@ impl DeviceState {
         matches!(self, DeviceState::DevReady | DeviceState::ProdReady)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Breaks if another state is added to signer_ready, or a wire name that the
+    // bridge and CLI match on changes.
+    #[test]
+    fn only_the_two_ready_states_may_sign_and_wire_names_are_stable() {
+        use DeviceState::*;
+        for (state, name, ready) in [
+            (Uninitialized, "uninitialized", false),
+            (DevReady, "devReady", true),
+            (ProdLocked, "prodLocked", false),
+            (ProdReady, "prodReady", true),
+            (LockedOut, "lockedOut", false),
+            (StorageFault, "storageFault", false),
+        ] {
+            assert_eq!(state.as_str(), name);
+            assert_eq!(state.signer_ready(), ready, "{name}");
+        }
+    }
+}
