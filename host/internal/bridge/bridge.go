@@ -15,10 +15,13 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/mdlayher/vsock"
@@ -68,6 +71,10 @@ type Options struct {
 	// get an error line and are closed. 0 disables the cap. It does not apply
 	// to unix or vsock listeners.
 	MaxConnsPerIP int
+	// MaxConnLifetime closes a client connection this long after it was
+	// accepted, so a slot cannot be held for ever by a client that keeps
+	// sending. 0, the default, sets no limit.
+	MaxConnLifetime time.Duration
 }
 
 type boundListener struct {
@@ -83,6 +90,7 @@ func Run(ctx context.Context, conn device.Conn, opts Options) error {
 		allowRemoteMgmt: opts.AllowRemoteMgmt,
 		maxConns:        opts.MaxConns,
 		maxPerIP:        opts.MaxConnsPerIP,
+		maxLifetime:     opts.MaxConnLifetime,
 	}
 	if b.maxConns <= 0 {
 		b.maxConns = defaultMaxConns
@@ -91,7 +99,10 @@ func Run(ctx context.Context, conn device.Conn, opts Options) error {
 	var listeners []boundListener
 	for _, spec := range opts.Listen {
 		raw, mgmt := splitMgmtSuffix(spec)
-		l, err := listen(raw)
+		// Warnings and refusals follow what the listener really permits,
+		// whichever option permitted it.
+		mgmt = mgmt || opts.AllowRemoteMgmt
+		l, err := listen(raw, mgmt)
 		if err != nil {
 			for _, prev := range listeners {
 				_ = prev.Close()
@@ -119,6 +130,7 @@ func Run(ctx context.Context, conn device.Conn, opts Options) error {
 
 	var wg sync.WaitGroup
 	b.syncTime(ctx) // best-effort initial sync
+	b.checkRecovery(ctx)
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
@@ -158,6 +170,10 @@ func exposureWarnings(spec string, addr net.Addr, mgmt bool) []string {
 			out = append(out, fmt.Sprintf("%s is not a loopback address; %s can request certificates from the device", spec, who))
 		}
 	case *net.UnixAddr:
+		if abstractSocket(a.Name) {
+			out = append(out, fmt.Sprintf("%s is an abstract socket, which has no file permissions; any local user in this network namespace can request certificates from the device", spec))
+			break
+		}
 		if !mgmt {
 			break
 		}
@@ -183,7 +199,14 @@ type bridge struct {
 	allowRemoteMgmt bool
 	maxConns        int
 	maxPerIP        int
+	maxLifetime     time.Duration
+	// seenReconnects is the link's reopen count when its status was last read.
+	seenReconnects atomic.Uint64
 }
+
+// reconnector is implemented by a link that can be reopened behind the
+// bridge's back; the count goes up each time it is.
+type reconnector interface{ Reconnects() uint64 }
 
 // splitMgmtSuffix strips a trailing "+mgmt" from a listen spec, reporting
 // whether it was present.
@@ -194,21 +217,44 @@ func splitMgmtSuffix(spec string) (string, bool) {
 	return spec, false
 }
 
-func listen(spec string) (net.Listener, error) {
+// abstractSocket reports whether a unix socket name is in Linux's abstract
+// namespace, where nothing limits who may connect.
+func abstractSocket(name string) bool {
+	return name != "" && (name[0] == '@' || name[0] == 0)
+}
+
+// listen opens one listener. mgmt says whether it will carry management
+// commands. Specs that would bind something other than what they say are
+// refused.
+func listen(spec string, mgmt bool) (net.Listener, error) {
 	scheme, addr, ok := strings.Cut(spec, ":")
 	if !ok {
 		return nil, fmt.Errorf("malformed listen spec %q (want scheme:addr)", spec)
 	}
 	switch scheme {
 	case "vsock":
-		var port uint32
-		if _, err := fmt.Sscanf(addr, "%d", &port); err != nil {
+		port, err := strconv.ParseUint(addr, 10, 32)
+		if err != nil {
 			return nil, fmt.Errorf("invalid vsock port %q: %w", addr, err)
 		}
-		return vsock.Listen(port, nil)
+		if port == math.MaxUint32 {
+			return nil, fmt.Errorf("invalid vsock port %q: it means any port", addr)
+		}
+		return vsock.Listen(uint32(port), nil)
 	case "tcp":
+		// An empty address listens on every interface, on a port nobody chose.
+		if _, port, err := net.SplitHostPort(addr); err != nil || port == "" {
+			return nil, fmt.Errorf("invalid tcp address %q (want HOST:PORT)", addr)
+		}
 		return net.Listen("tcp", addr)
 	case "unix":
+		// An empty name makes an abstract socket with a random name.
+		if addr == "" {
+			return nil, errors.New("empty unix socket path")
+		}
+		if mgmt && abstractSocket(addr) {
+			return nil, errors.New("management commands are not allowed on an abstract socket, which any local user can connect to; use a filesystem path")
+		}
 		return net.Listen("unix", addr)
 	default:
 		return nil, fmt.Errorf("unknown listen scheme %q", scheme)
@@ -327,7 +373,14 @@ func (l *ipLimiter) release(ip string) {
 
 func (b *bridge) handleConn(ctx context.Context, conn net.Conn, listenerAllowsMgmt bool) {
 	defer func() { _ = conn.Close() }()
-	context.AfterFunc(ctx, func() { _ = conn.Close() })
+	// Stopped on return: ctx lives as long as the bridge, and would otherwise
+	// keep every connection it ever saw.
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
+	if b.maxLifetime > 0 {
+		expire := time.AfterFunc(b.maxLifetime, func() { _ = conn.Close() })
+		defer expire.Stop()
+	}
 
 	scanner := bufio.NewScanner(conn)
 	scanner.Buffer(make([]byte, 0, 64*1024), maxRequest)
@@ -412,7 +465,48 @@ func (b *bridge) forward(ctx context.Context, line []byte, listenerAllowsMgmt bo
 		log.Printf("bridge: device error: %v", err)
 		return errorLine("device unavailable")
 	}
+	b.noteReconnect(ctx)
 	return resp
+}
+
+// noteReconnect reads the device's status again if the link has been reopened
+// since it was last read: the device behind it may have rebooted.
+func (b *bridge) noteReconnect(ctx context.Context) {
+	r, ok := b.conn.(reconnector)
+	if !ok {
+		return
+	}
+	if n := r.Reconnects(); b.seenReconnects.Swap(n) != n {
+		b.checkRecovery(ctx)
+	}
+}
+
+// checkRecovery warns when the device booted with its physical-recovery strap
+// set, or still holds unauthenticated records. The bridge carries on either
+// way.
+func (b *bridge) checkRecovery(ctx context.Context) {
+	req := hsmproto.Request{Status: &hsmproto.Empty{}}
+	line, err := req.Marshal()
+	if err != nil {
+		log.Printf("bridge: reading device status: %v", err)
+		return
+	}
+	resp, err := b.conn.RoundTrip(ctx, line)
+	if err != nil {
+		log.Printf("bridge: reading device status: %v", err)
+		return
+	}
+	var r hsmproto.Response
+	if json.Unmarshal(resp, &r) != nil || r.Hsm == nil || r.Hsm.Status == nil {
+		log.Printf("bridge: reading device status: unexpected reply: %s", clip(resp))
+		return
+	}
+	if r.Hsm.Status.PhysicalRecovery {
+		log.Printf("bridge: WARNING: the device booted with the physical-recovery strap set: anyone who can reach its management commands can erase or reflash it without the PIN, and it refuses to unlock; remove the jumper and power-cycle it")
+	}
+	if r.Hsm.Status.LegacyRecords {
+		log.Printf("bridge: WARNING: the device still holds flash records from older firmware, which are not authenticated; unlock it once to have them rewritten")
+	}
 }
 
 func (b *bridge) timeSyncLoop(ctx context.Context) {
@@ -436,13 +530,15 @@ func (b *bridge) syncTime(ctx context.Context) {
 	if err != nil {
 		return
 	}
-	cctx, cancel := context.WithTimeout(ctx, connDeadline)
-	defer cancel()
-	resp, err := b.conn.RoundTrip(cctx, line)
+	// No deadline of its own: it would also count the wait for the link, and an
+	// exchange started with almost none of it left fails and takes the link
+	// down, which relocks a production device. The link bounds every exchange.
+	resp, err := b.conn.RoundTrip(ctx, line)
 	if err != nil {
 		log.Printf("bridge: time sync failed: %v", err)
 		return
 	}
+	b.noteReconnect(ctx)
 	var r hsmproto.Response
 	switch {
 	case json.Unmarshal(resp, &r) != nil:

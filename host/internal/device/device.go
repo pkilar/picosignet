@@ -6,17 +6,22 @@ package device
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.bug.st/serial"
+
+	"github.com/pkilar/picosignet/host/internal/hsmproto"
 )
 
 // USB identifiers the firmware advertises. 0x1209 is the pid.codes community
@@ -31,8 +36,16 @@ const (
 // device's slowest operation (Argon2id unlock).
 const DefaultTimeout = 10 * time.Second
 
-// maxLine caps an inbound response line.
-const maxLine = 64 * 1024
+const (
+	// maxLine caps an inbound response line.
+	maxLine = 64 * 1024
+	// maxDiscard bounds how much of a longer line is read to find its end.
+	maxDiscard = 1 << 20
+)
+
+// ErrReplyTooLarge reports a response line longer than the cap. All of it was
+// read and discarded, so the link is still in step and stays open.
+var ErrReplyTooLarge = errors.New("response exceeds maximum line length")
 
 // Conn is the device transport the bridge and CLI depend on.
 type Conn interface {
@@ -72,6 +85,10 @@ type Serial struct {
 	// late response, so the link must be reopened before the next request to
 	// avoid delivering a stale response to the wrong caller.
 	poisoned bool
+	// identity is the serial the device reported when the link was first
+	// opened; only touched under lock.
+	identity   string
+	reconnects atomic.Uint64
 }
 
 func openSerialPort(path string) (linkPort, error) {
@@ -158,8 +175,16 @@ func OpenSerial(path, usbSerial string, timeout time.Duration) (*Serial, error) 
 		_ = port.Close()
 		return nil, fmt.Errorf("setting read timeout: %w", err)
 	}
-	return newSerial(port, path, timeout, openSerialPort), nil
+	s := newSerial(port, path, timeout, openSerialPort)
+	if err := s.identify(); err != nil {
+		_ = s.Close()
+		return nil, fmt.Errorf("identifying the device on %s: %w", path, err)
+	}
+	return s, nil
 }
+
+// Reconnects counts the times the link has been reopened.
+func (s *Serial) Reconnects() uint64 { return s.reconnects.Load() }
 
 // errTimeout wraps both sentinels so callers can match either
 // context.DeadlineExceeded or os.ErrDeadlineExceeded.
@@ -217,13 +242,18 @@ func (s *Serial) RoundTrip(ctx context.Context, req []byte) ([]byte, error) {
 	s.r.Reset(exchangeReader{s})
 
 	line := append(append([]byte(nil), req...), '\n')
-	if _, err := port.Write(line); err != nil {
+	if n, err := port.Write(line); err != nil || n != len(line) {
+		// A request cut short leaves the device waiting for the rest of a line.
 		s.poisoned = true
+		if err == nil {
+			err = io.ErrShortWrite
+		}
 		return nil, fmt.Errorf("writing request: %w", err)
 	}
 	resp, err := s.readLine()
-	if err != nil {
-		// Any read failure (timeout included) leaves framing desynchronized.
+	if err != nil && !errors.Is(err, ErrReplyTooLarge) {
+		// Any other read failure (timeout included) leaves framing
+		// desynchronized.
 		s.poisoned = true
 		return nil, err
 	}
@@ -233,24 +263,38 @@ func (s *Serial) RoundTrip(ctx context.Context, req []byte) ([]byte, error) {
 		s.poisoned = true
 		return nil, errors.New("unexpected extra data after response")
 	}
+	if err != nil {
+		return nil, err
+	}
 	return resp[:len(resp)-1], nil // strip trailing newline
 }
 
-// readLine reads up to and including the next newline, giving up as soon as
-// more than maxLine bytes have arrived without one. ReadSlice yields in
-// buffer-sized chunks, so the cap is enforced while reading rather than after
-// an unbounded accumulation.
+// readLine reads up to and including the next newline. A line longer than
+// maxLine is read to its end without being kept and reported as
+// ErrReplyTooLarge: giving up in the middle would mean reopening the port, and
+// that relocks a production device. ReadSlice yields in buffer-sized chunks,
+// so both caps are enforced while reading rather than after an unbounded
+// accumulation.
 func (s *Serial) readLine() ([]byte, error) {
 	var acc []byte
+	total := 0
 	for {
 		chunk, err := s.r.ReadSlice('\n')
-		acc = append(acc, chunk...)
-		if len(acc) > maxLine {
-			// Oversize/garbled framing — treat the link as untrustworthy.
-			return nil, errors.New("response exceeds maximum line length")
+		total += len(chunk)
+		switch {
+		case total > maxDiscard:
+			// Garbled framing — treat the link as untrustworthy.
+			return nil, fmt.Errorf("reading response: no end of line within %d bytes", maxDiscard)
+		case total > maxLine:
+			acc = nil
+		default:
+			acc = append(acc, chunk...)
 		}
 		switch {
 		case err == nil:
+			if total > maxLine {
+				return nil, ErrReplyTooLarge
+			}
 			return acc, nil
 		case errors.Is(err, bufio.ErrBufferFull):
 			continue
@@ -270,18 +314,18 @@ const drainTimeout = 100 * time.Millisecond
 // not finishing a late reply, and waiting on it would hold the link forever.
 const drainMax = time.Second
 
-// reconnect closes and reopens the serial port, then actively drains any
-// bytes the device emits in the following window before clearing the
-// poisoned flag. The caller must hold the exchange lock.
+// reconnect closes and reopens the serial port and brings the link back into
+// step before clearing the poisoned flag. The caller must hold the exchange
+// lock.
 //
 // Reopening the OS handle does not by itself guarantee a clean slate: the
 // underlying serial library issues no explicit flush, and a still-in-flight
 // device write (e.g. a response to the request the previous, poisoned
 // exchange gave up on) can land on the newly reopened port moments later,
 // where it would otherwise be misdelivered as the answer to an unrelated
-// subsequent request. Draining here is defense-in-depth alongside the
-// device-side fix (the firmware no longer blocks a response on PIN backoff,
-// which was the main way a reply could arrive this late).
+// subsequent request. So the port is drained, and then identify waits for the
+// device to answer a request of its own: that also proves the same device is
+// still there.
 func (s *Serial) reconnect() error {
 	s.portMu.Lock()
 	if s.closed {
@@ -300,27 +344,96 @@ func (s *Serial) reconnect() error {
 	if err != nil {
 		return fmt.Errorf("reopening %s: %w", s.path, err)
 	}
-	if !drainStale(port) {
-		_ = port.Close()
-		return fmt.Errorf("reopening %s: device keeps sending unsolicited data", s.path)
-	}
-	if err := port.SetReadTimeout(s.timeout); err != nil {
-		_ = port.Close()
-		return fmt.Errorf("setting read timeout: %w", err)
-	}
-
+	// Installed before the handshake, so Close can interrupt it.
 	s.portMu.Lock()
-	defer s.portMu.Unlock()
 	if s.closed {
+		s.portMu.Unlock()
 		_ = port.Close()
 		return errors.New("device closed")
 	}
 	s.port = port
-	s.r.Reset(exchangeReader{s})
+	s.portMu.Unlock()
+
+	err = s.resync(port)
+
+	s.portMu.Lock()
+	defer s.portMu.Unlock()
+	if s.closed {
+		// Close already closed the port.
+		return errors.New("device closed")
+	}
+	if err != nil {
+		_ = port.Close()
+		s.port = nil
+		return fmt.Errorf("reopening %s: %w", s.path, err)
+	}
 	s.poisoned = false
+	s.reconnects.Add(1)
 	// Reopening drops DTR, which the firmware treats as a host disconnect and
 	// re-locks. Operators need to see why a device suddenly wants unlocking.
 	log.Printf("device: reopened %s after a failed exchange; this dropped DTR, which re-locks a production device until it is unlocked again", s.path)
+	return nil
+}
+
+// resync discards what a freshly reopened port has to say and then identifies
+// the device on it.
+func (s *Serial) resync(port linkPort) error {
+	if !drainStale(port) {
+		return errors.New("device keeps sending unsolicited data")
+	}
+	if err := port.SetReadTimeout(s.timeout); err != nil {
+		return fmt.Errorf("setting read timeout: %w", err)
+	}
+	return s.identify()
+}
+
+// identify asks the device for its status and remembers the serial it
+// reports, or compares it with the one remembered. The device answers in
+// request order, so every line ahead of the status reply belongs to an earlier,
+// abandoned request and is discarded. The serial names a device, it does not
+// authenticate it: hardware built to lie can report any serial. The caller must
+// hold the exchange lock, or be the only user of s.
+func (s *Serial) identify() error {
+	line, err := (&hsmproto.Request{Status: &hsmproto.Empty{}}).Marshal()
+	if err != nil {
+		return err
+	}
+	s.deadline = time.Now().Add(s.timeout)
+	port := s.curPort()
+	if err := port.ResetInputBuffer(); err != nil {
+		return fmt.Errorf("discarding stale input: %w", err)
+	}
+	s.r.Reset(exchangeReader{s})
+	line = append(line, '\n')
+	if n, err := port.Write(line); err != nil || n != len(line) {
+		if err == nil {
+			err = io.ErrShortWrite
+		}
+		return fmt.Errorf("writing status request: %w", err)
+	}
+	var serialNo string
+	for serialNo == "" {
+		reply, err := s.readLine()
+		if errors.Is(err, ErrReplyTooLarge) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("no answer to a status request: %w", err)
+		}
+		var resp hsmproto.Response
+		if json.Unmarshal(reply, &resp) == nil && resp.Hsm != nil && resp.Hsm.Status != nil {
+			serialNo = resp.Hsm.Status.Serial
+		}
+	}
+	// If the abandoned request was itself a status, the line just read answered
+	// that one and ours is still coming.
+	if !drainStale(port) {
+		return errors.New("device keeps sending unsolicited data")
+	}
+	if s.identity != "" && serialNo != s.identity {
+		return fmt.Errorf("a different device answers there (serial %.64q, expected %.64q); refusing to use it", serialNo, s.identity)
+	}
+	s.identity = serialNo
 	return nil
 }
 

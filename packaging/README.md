@@ -112,6 +112,13 @@ Defaults and behaviour:
   restart the unit, then run `sudo picosignet unlock --bridge
   unix:/run/picosignet/mgmt.sock`. `RuntimeDirectory=picosignet` is `0750` and
   owned by the unit's dynamic user, so only root can reach that socket.
+- **Arguments:** `PICOSIGNET_BRIDGE_ARGS` holds flags only. A stray word, such
+  as a listener without `--listen` or a space after a comma in the list, stops
+  the service instead of being ignored. Use a filesystem path for unix sockets:
+  an empty path is refused, and so is `+mgmt` on an abstract (`unix:@name`)
+  socket. `--max-conn-lifetime 1h` closes client connections after that long
+  (default: no limit).
+- **Initialization:** `picosignet init` requires `--dev` or `--prod`.
 - **Device binding:** the unit is `BindsTo=dev-picosignet.device`, so it starts
   only when the PicoSignet is plugged in and stops when it is removed. This
   relies on the `TAG+="systemd"` in `60-picosignet.rules`.

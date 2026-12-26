@@ -72,16 +72,16 @@ func TestSignerLineHostileInputs(t *testing.T) {
 		{"second object after space", `{"ping":{}} {"hsm":{"status":{}}}`, true},
 		{"trailing garbage", `{"ping":{}} x`, true},
 		{"truncated", `{"ping":{}`, true},
-		// Keys the device would ignore: dropped, never forwarded as hsm.
-		{"invalid utf8 key", "{\"hs\xffm\":{\"status\":{}}}", false},
-		{"lone surrogate key", `{"\ud800hsm":{"status":{}}}`, false},
-		{"hsm with nul", `{"hsm\u0000":{"status":{}}}`, false},
-		{"prefix key", `{"xhsm":{"status":{}}}`, false},
-		{"padded key", `{" hsm":{"status":{}}}`, false},
-		// hsm below the top level is a value, not a variant.
-		{"nested in signSshKey", `{"signSshKey":{"hsm":{"status":{}},"ssh_key":"k"}}`, false},
-		{"nested in ping", `{"ping":{"hsm":{"status":{}}}}`, false},
-		{"hsm as string value", `{"ping":"hsm"}`, false},
+		// Keys that are not hsm but not anything else either.
+		{"invalid utf8 key", "{\"hs\xffm\":{\"status\":{}}}", true},
+		{"lone surrogate key", `{"\ud800hsm":{"status":{}}}`, true},
+		{"hsm with nul", `{"hsm\u0000":{"status":{}}}`, true},
+		{"prefix key", `{"xhsm":{"status":{}}}`, true},
+		{"padded key", `{" hsm":{"status":{}}}`, true},
+		// hsm below the top level is an unknown field.
+		{"nested in signSshKey", `{"signSshKey":{"hsm":{"status":{}},"ssh_key":"k"}}`, true},
+		{"nested in ping", `{"ping":{"hsm":{"status":{}}}}`, true},
+		{"hsm as string value", `{"ping":"hsm"}`, true},
 		{"invalid utf8 value", "{\"signSshKey\":{\"key_id\":\"a\xffb\"}}", false},
 		{"lone surrogate value", `{"signSshKey":{"key_id":"\ud800"}}`, false},
 		{"legit sign", `{"signSshKey":{"ssh_key":"k","key_id":"i","principals":["p"],"validity":"1h"}}`, false},
