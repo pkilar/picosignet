@@ -99,7 +99,8 @@ install:              ## install the PicoSignet CLI to $(GOPATH)/bin (on PATH)
 	cd host && go install ./cmd/picosignet
 
 .PHONY: go-test
-go-test:
+go-test:              ## host vet + tests (two packages drive the simulator: build it first)
+	cargo build -p hsm-sim
 	cd host && go vet ./... && go test ./...
 
 # ---- Differential & HIL ---------------------------------------------------

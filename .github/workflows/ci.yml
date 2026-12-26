@@ -92,6 +92,10 @@ jobs:
         with:
           go-version: "1.27"
           cache-dependency-path: host/go.sum
+      # Two test packages build the simulator and run at the same time. Built
+      # here first, their builds find it done, and rustup installs the targets
+      # that rust-toolchain.toml pins once instead of twice at once.
+      - run: cargo build -p hsm-sim
       - working-directory: host
         run: |
           go vet ./...
