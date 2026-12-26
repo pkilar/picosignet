@@ -9,11 +9,22 @@
 #       ignores signatures until P4; this validates the seal/sign step)
 #   P2  burn the boot-key hash: BOOTKEY0 + BOOT_FLAGS1.KEY_VALID  [IRREVERSIBLE]
 #   P3  power-cycle check: signed image still boots               (reversible)
-#   P4  burn CRIT1.SECURE_BOOT_ENABLE                  [IRREVERSIBLE — point of
-#       no return: only images signed with keys/PicoSignet-boot.pem will ever boot]
+#   P4  mandatory lockdown, in this order, each read back         [IRREVERSIBLE]
+#         a. BOOT_FLAGS1.KEY_INVALID = 0xE  (no key can be added later)
+#         b. CRIT1.SECURE_BOOT_ENABLE       (point of no return: only images
+#            signed with keys/PicoSignet-boot.pem will ever boot)
+#         c. CRIT1.DEBUG_DISABLE            (secure boot does not close SWD)
 #   P5  optional hardening, each gated separately                 [IRREVERSIBLE]
 #
-# Run each stage explicitly:  scripts/provision_production.sh <P1|P2|P3|P4|P5>
+# Usage: scripts/provision_production.sh <P1|P2|P3|P4|P5>
+#            [--leave-debug-open-not-for-production]     (P4 only)
+# The flag skips P4c. Such a unit is NOT a locked-down production unit: the
+# summary says so and the exit status is 3.
+#
+# Exit status of P4 and P5: 0 = the fuses read back as a locked-down unit,
+# 3 = the stage finished but the unit is NOT locked down, anything else = it
+# stopped on an error.
+#
 # The device must be in BOOTSEL mode for every stage (picosignet reboot-bootloader,
 # or hold BOOTSEL while plugging in). Every irreversible gate requires typing
 # the literal confirmation phrase.
@@ -25,11 +36,14 @@
 # '--ser <serial>'); only --bus/--address/--ser are accepted in it.
 #
 # Each stage reads current OTP state first (read-only) and acts on it:
-#   * P2 skips if the key is already burned (BOOTKEY0 is one-time — never re-burn).
-#   * P4 REFUSES unless a valid key is present (KEY_VALID set), else exits without
-#     burning — enabling secure boot with no key would brick the board.
-#   * P4/P5 skip fuses that are already set. Unreadable or unparseable state
-#     aborts the stage (nothing is guessed).
+#   * P2 burns nothing if the key is already burned (BOOTKEY0 is one-time —
+#     never re-burn); it then checks that the key on the board is the one in
+#     the seal JSON, and stops with an error if it is not.
+#   * P4 REFUSES unless KEY_VALID is exactly slot 0, KEY_INVALID leaves slot 0
+#     usable and BOOTKEY0 equals the hash in the seal JSON.
+#   * P4/P5 skip fuses that are already set, so P4 also completes a unit that
+#     was locked down by an earlier version of this script. Unreadable or
+#     unparseable state aborts the stage (nothing is guessed).
 #
 # Prerequisites: make keygen && make uf2-signed; keys/PicoSignet-boot.pem backed up
 # OFFLINE, TWICE — after P4, losing it permanently bricks firmware updates.
@@ -41,6 +55,22 @@ signed_uf2="$root/target/thumbv8m.main-none-eabihf/release/hsm-fw-signed.uf2"
 bootkey_otp="$root/keys/picosignet-bootkey-otp.json"
 
 stage="${1:-}"
+[ "$#" -gt 0 ] && shift
+
+die() { echo "ERROR: $*" >&2; exit 1; }
+
+# The only option. It is long and spelled out, and an argument rather than a
+# variable, so that it cannot be set by accident or left over in a shell.
+leave_debug_open=0
+for arg in "$@"; do
+    case "$arg:$stage" in
+    --leave-debug-open-not-for-production:P4) leave_debug_open=1 ;;
+    *) die "unexpected argument '$arg' for stage '$stage'. No fuses were touched." ;;
+    esac
+done
+
+# Every fuse write this run has attempted, for the report on abort.
+BURNS=()
 
 gate() { # gate <stage> <description...>
     local s="$1"; shift
@@ -51,8 +81,15 @@ gate() { # gate <stage> <description...>
     echo " This burns OTP fuses on the connected device. There is no undo."
     echo "=============================================================="
     printf 'Type "BURN %s" to continue: ' "$s"
-    read -r answer
-    [ "$answer" = "BURN $s" ] || { echo "aborted (no fuses touched)"; exit 1; }
+    read -r answer || answer=""
+    if [ "$answer" != "BURN $s" ]; then
+        if [ "${#BURNS[@]}" -eq 0 ]; then
+            echo "aborted (no fuses touched)"
+        else
+            echo "aborted at 'BURN $s': that fuse was not burned"
+        fi
+        exit 1
+    fi
 }
 
 need_artifacts() {
@@ -70,8 +107,6 @@ need_artifacts() {
 # attached, pin one with PICOTOOL_DEVICE_SEL (see header).
 DEV_SEL=()
 DEV_DESC=""
-
-die() { echo "ERROR: $*" >&2; exit 1; }
 
 resolve_device() {
     local pin="${PICOTOOL_DEVICE_SEL:-}" d bus addr ser i=0
@@ -146,29 +181,188 @@ require_device() {
     fi
 }
 
+# The helpers below that return through a global must be called as plain
+# statements: they end the script themselves on anything they cannot read.
+
+# otp_get <selector> -> OTP_OUT, picotool's readout without descriptions.
+otp_get() {
+    OTP_OUT="$(picotool otp get -n "${DEV_SEL[@]}" "$1" 2>/dev/null)" ||
+        die "'picotool otp get $1' failed on the target device; refusing to guess."
+    OTP_OUT="${OTP_OUT//$'\r'/}"
+}
+
+# otp_field <REGISTER.FIELD> -> FIELD_VALUE (decimal).
+# picotool prints "    field NAME (bits 0-3) = e": hex with NO 0x prefix
+# ("= %x" in otp get, picotool 2.2.0 and 2.3.1). For registers kept in several
+# rows it is the value of the rows' vote, which is what the bootrom acts on.
+# Exactly one such line, for the field that was asked for, or nothing.
+otp_field() {
+    local sel="$1" line re count=0 width=0
+    otp_get "$sel"
+    re="^[[:space:]]*field ${sel#*.} \((bit [0-9]+|bits ([0-9]+)-([0-9]+))\) = ([0-9a-f]{1,6})[[:space:]]*$"
+    while IFS= read -r line; do
+        [[ "$line" =~ $re ]] || continue
+        count=$((count + 1))
+        width=1
+        [ -z "${BASH_REMATCH[2]}" ] || width=$((BASH_REMATCH[3] - BASH_REMATCH[2] + 1))
+        FIELD_VALUE=$((16#${BASH_REMATCH[4]}))
+    done <<<"$OTP_OUT"
+    if [ "$count" -ne 1 ] || [ $((FIELD_VALUE >> width)) -ne 0 ]; then
+        die "cannot parse the value of $sel from picotool output; refusing to guess. Output was: $OTP_OUT"
+    fi
+}
+
 # otp_state <selector> -> echoes 'set' (nonzero) | 'clear' (zero).
-# Parses the first token after the last '=' in picotool's (-n) readout, which
-# must be a whole hex (0x...) or decimal number. FAIL CLOSED: if the read fails or
-# the value is anything else, print an error on stderr and return 1. Callers MUST
-# use the plain-assignment form  x="$(otp_state SEL)"  so set -e aborts the script
-# (inside echo/test/|| contexts the failure would be swallowed).
-# ASSUMPTION (unverified, no hardware): picotool prints "NAME = 0x<hex>" (or a
-# bare decimal) for 'otp get -n'; bare hex without 0x is deliberately rejected.
+# Callers MUST use the plain-assignment form  x="$(otp_state SEL)"  so set -e
+# aborts the script (inside echo/test/|| contexts the failure would be swallowed).
 otp_state() {
-    local sel="$1" out line val digits
-    if ! out="$(picotool otp get -n "${DEV_SEL[@]}" "$sel" 2>/dev/null)"; then
-        echo "ERROR: 'picotool otp get $sel' failed on the target device; refusing to guess." >&2
-        return 1
+    local FIELD_VALUE
+    otp_field "$1"
+    if [ "$FIELD_VALUE" -ne 0 ]; then echo set; else echo clear; fi
+}
+
+# expected_bootkey -> EXPECTED_ROWS: what BOOTKEY0_0..15 must read for the hash
+# in the seal JSON (32 bytes, two per ECC row, low byte first).
+expected_bootkey() {
+    local rows
+    command -v jq >/dev/null || die "need 'jq' to read the boot-key hash from the seal JSON"
+    [ -f "$bootkey_otp" ] || die "missing $bootkey_otp — run 'make uf2-signed'"
+    rows="$(jq -r -s '
+        if length == 1 and (.[0].bootkey0 | type == "array" and length == 32
+            and all(.[]; type == "number" and . == floor and . >= 0 and . <= 255)
+            and any(.[]; . != 0))
+        then .[0].bootkey0 as $k | range(16) | $k[2 * .] + 256 * $k[2 * . + 1]
+        else error("no usable bootkey0") end' "$bootkey_otp")" ||
+        die "$bootkey_otp does not hold a 32-byte boot-key hash in .bootkey0"
+    mapfile -t EXPECTED_ROWS <<<"$rows"
+    [ "${#EXPECTED_ROWS[@]}" -eq 16 ] || die "could not derive 16 key rows from $bootkey_otp"
+}
+
+# bootkey_diff -> KEY_DIFF: empty if BOOTKEY0 on the device is the expected
+# hash, else the first row that differs. A row reads "    VALUE 0x1234"
+# (picotool 2.3.1) or "    VALUE 0x2a1234" with the ECC bits on top (2.2.0).
+# picotool does not correct ECC, so a row it warns about cannot be trusted.
+bootkey_diff() {
+    local i line value count
+    local re='^[[:space:]]*VALUE 0x([0-9a-f]{2})?([0-9a-f]{4})[[:space:]]*$'
+    KEY_DIFF=""
+    for ((i = 0; i < 16; i++)); do
+        otp_get "BOOTKEY0_$i"
+        [[ "$OTP_OUT" != *WARNING* ]] ||
+            die "picotool warns about BOOTKEY0_$i; refusing to trust it. Output was: $OTP_OUT"
+        count=0
+        while IFS= read -r line; do
+            [[ "$line" =~ $re ]] || continue
+            count=$((count + 1))
+            value=$((16#${BASH_REMATCH[2]}))
+        done <<<"$OTP_OUT"
+        if [ "$count" -ne 1 ] || ! grep -Eq "^ROW 0x[0-9a-f]+: OTP_DATA_BOOTKEY0_$i( |$)" <<<"$OTP_OUT"; then
+            die "cannot parse BOOTKEY0_$i from picotool output; refusing to guess. Output was: $OTP_OUT"
+        fi
+        if [ "$value" -ne "${EXPECTED_ROWS[$i]}" ]; then
+            KEY_DIFF="$(printf 'BOOTKEY0_%d reads 0x%04x, the seal JSON says 0x%04x' \
+                "$i" "$value" "${EXPECTED_ROWS[$i]}")"
+            return 0
+        fi
+    done
+}
+
+# Everything that must hold before secure boot may rest on this board's keys.
+check_boot_key() {
+    otp_field BOOT_FLAGS1.KEY_VALID
+    [ "$FIELD_VALUE" -ne 0 ] ||
+        die "BOOT_FLAGS1.KEY_VALID = 0x0: no boot key is valid, so secure boot would BRICK the board. Run P2 first."
+    [ "$FIELD_VALUE" -eq 1 ] ||
+        die "$(printf 'BOOT_FLAGS1.KEY_VALID = 0x%x, but it must be exactly 0x1 (slot 0 only). A key this script did not burn is marked valid: do not trust this board.' "$FIELD_VALUE")"
+    otp_field BOOT_FLAGS1.KEY_INVALID
+    [ $((FIELD_VALUE & 1)) -eq 0 ] ||
+        die "$(printf 'BOOT_FLAGS1.KEY_INVALID = 0x%x: slot 0, which holds the boot key, is invalidated, so secure boot would BRICK the board.' "$FIELD_VALUE")"
+    bootkey_diff
+    [ -z "$KEY_DIFF" ] ||
+        die "the boot key on the device is not the one in $bootkey_otp: $KEY_DIFF."
+}
+
+require_spare_slots_closed() {
+    otp_field BOOT_FLAGS1.KEY_INVALID
+    [ "$FIELD_VALUE" -eq $((0xE)) ] ||
+        die "$(printf 'BOOT_FLAGS1.KEY_INVALID reads 0x%x, not 0xe (slots 1-3 invalid, slot 0 usable).' "$FIELD_VALUE")"
+}
+
+# ---- fuse writes ------------------------------------------------------------
+# burn <REGISTER.FIELD> <value>: one write, then read the fuse back. The attempt
+# is recorded first, because a write that fails may still have set bits.
+burn() {
+    BURNS+=("$1")
+    picotool otp set "$1" "$2" "${DEV_SEL[@]}" ||
+        die "'picotool otp set $1 $2' failed. The fuse may be partly written."
+    otp_field "$1"
+    [ "$FIELD_VALUE" -eq $(($2)) ] ||
+        die "$(printf '%s reads back 0x%x after writing %s: the burn did not stick.' "$1" "$FIELD_VALUE" "$2")"
+}
+
+on_exit() {
+    local rc=$?
+    case "$rc" in 0 | 3) return ;; esac
+    if [ "${#BURNS[@]}" -eq 0 ]; then
+        echo "Nothing was burned in this stage." >&2
+    else
+        echo "Burns attempted in this stage before it stopped: ${BURNS[*]}." >&2
+        echo "The final state was NOT verified. Fix the cause and re-run the stage." >&2
     fi
-    line="$(printf '%s\n' "$out" | grep '=' | tail -1 || true)"
-    val="$(printf '%s' "${line##*=}" | tr -d '\r' | awk '{print $1; exit}')"
-    if ! [[ "$val" =~ ^(0[xX][0-9A-Fa-f]+|[0-9]+)$ ]]; then
-        echo "ERROR: cannot parse the value of $sel from picotool output (line: '$line'); refusing to guess." >&2
-        return 1
+}
+
+# Read every relevant fuse back and say what kind of unit this is. Ends the
+# script with status 3 if it is not a locked-down production unit.
+summary() {
+    local kv ki sbe dbg gd_en gd_sens pbt key
+    local -a missing=()
+    otp_field BOOT_FLAGS1.KEY_VALID
+    kv="$FIELD_VALUE"
+    otp_field BOOT_FLAGS1.KEY_INVALID
+    ki="$FIELD_VALUE"
+    bootkey_diff
+    key="${KEY_DIFF:-matches the seal JSON}"
+    otp_field CRIT1.SECURE_BOOT_ENABLE
+    sbe="$FIELD_VALUE"
+    otp_field CRIT1.DEBUG_DISABLE
+    dbg="$FIELD_VALUE"
+    otp_field CRIT1.GLITCH_DETECTOR_ENABLE
+    gd_en="$FIELD_VALUE"
+    otp_field CRIT1.GLITCH_DETECTOR_SENS
+    gd_sens="$FIELD_VALUE"
+    otp_field BOOT_FLAGS0.DISABLE_BOOTSEL_USB_PICOBOOT_IFC
+    pbt="$FIELD_VALUE"
+
+    [ "$kv" -eq 1 ] || missing+=("KEY_VALID is not exactly slot 0")
+    [ "$ki" -eq $((0xE)) ] || missing+=("spare boot-key slots are not invalidated (run P4)")
+    [ -z "$KEY_DIFF" ] || missing+=("BOOTKEY0 is not the key in the seal JSON")
+    [ "$sbe" -eq 1 ] || missing+=("secure boot is not enabled (run P4)")
+    [ "$dbg" -eq 1 ] || missing+=("DEBUG IS OPEN: a probe can read the device's secrets (run P4)")
+
+    echo
+    echo "---- fuse state read back from $DEV_DESC ----"
+    printf '  BOOT_FLAGS1.KEY_VALID         = 0x%x\n' "$kv"
+    printf '  BOOT_FLAGS1.KEY_INVALID       = 0x%x\n' "$ki"
+    printf '  BOOTKEY0                      : %s\n' "$key"
+    printf '  CRIT1.SECURE_BOOT_ENABLE      = %d\n' "$sbe"
+    printf '  CRIT1.DEBUG_DISABLE           = %d\n' "$dbg"
+    printf '  CRIT1.GLITCH_DETECTOR_ENABLE  = %d\n' "$gd_en"
+    printf '  CRIT1.GLITCH_DETECTOR_SENS    = %d\n' "$gd_sens"
+    printf '  BOOT_FLAGS0.DISABLE_BOOTSEL_USB_PICOBOOT_IFC = %d\n' "$pbt"
+    if [ "$pbt" -eq 1 ]; then
+        echo "PICOBOOT: disabled. picotool can no longer load, read or erase over USB;"
+        echo "  update by copying a signed UF2 to the BOOTSEL drive."
+    else
+        echo "PICOBOOT: NOT disabled (optional, P5). Whoever holds the board can still"
+        echo "  read, erase and rewrite flash with picotool."
     fi
-    digits="${val#0[xX]}"
-    digits="$(printf '%s' "$digits" | tr -d '0' || true)"
-    if [ -n "$digits" ]; then echo set; else echo clear; fi
+    if [ "${#missing[@]}" -eq 0 ]; then
+        echo "RESULT: locked-down production unit (one boot key, secure boot on, debug off)."
+        return 0
+    fi
+    echo "!!! RESULT: NOT A LOCKED-DOWN PRODUCTION UNIT !!!"
+    printf '!!!   - %s\n' "${missing[@]}"
+    exit 3
 }
 
 case "$stage" in
@@ -196,10 +390,16 @@ P2)
     kv="$(otp_state BOOT_FLAGS1.KEY_VALID)"
     if [ "$kv" = set ]; then
         echo "BOOT_FLAGS1.KEY_VALID is already set — the boot key was burned previously."
-        echo "Existing key rows on the device:"
-        picotool otp get "${DEV_SEL[@]}" BOOTKEY0_0 BOOTKEY0_1 BOOTKEY0_2 BOOTKEY0_3
-        echo "Skipping P2 (the key is one-time; re-burning is unnecessary and unsafe)."
-        echo "Confirm the rows above match $bootkey_otp, then continue to P3."
+        echo "Nothing is burned (the key is one-time; re-burning is unnecessary and unsafe)."
+        # Read-only. "Already burned" is checked, not assumed: an 'otp load'
+        # that was interrupted can leave KEY_VALID set over blank or partial
+        # key rows. Secure boot is still off, so such a board is not bricked,
+        # but it must not go on to P4 (see "An interrupted P2" in
+        # docs/PROVISIONING.md).
+        expected_bootkey
+        check_boot_key
+        echo "Verified: slot 0 is the only valid boot key and holds the hash in $bootkey_otp."
+        echo "Continue to P3."
         exit 0
     fi
     # kv is 'clear' here (an unreadable/unparseable flag already aborted in
@@ -239,39 +439,66 @@ P3)
     echo "boots and 'picosignet status' shows secure boot: false (not enforced yet)."
     ;;
 P4)
+    trap on_exit EXIT
+    expected_bootkey
     require_device
-    # Idempotency: if secure boot is already enabled, there is nothing to do.
+    # FAIL-CLOSED PRECONDITION, also on a unit where secure boot is already on
+    # (completing an earlier lockdown): no fuse is written unless slot 0 is the
+    # one valid key and holds this project's hash.
+    check_boot_key
+    echo "Precondition OK: slot 0 is the only valid boot key and matches $bootkey_otp."
+
+    echo
+    echo "(a) Invalidate the unused boot-key slots 1-3, so that no other key can be"
+    echo "    enrolled later. This must be in place before secure boot is relied on."
+    otp_field BOOT_FLAGS1.KEY_INVALID
+    if [ "$FIELD_VALUE" -eq $((0xE)) ]; then
+        echo "    already set — skipping."
+    else
+        gate P4-KEYS "invalidate boot-key slots 1-3 (BOOT_FLAGS1.KEY_INVALID = 0xE)"
+        check_boot_key # again: the gate may have waited a long time
+        burn BOOT_FLAGS1.KEY_INVALID 0xE
+    fi
+
+    echo
+    echo "(b) Enable secure boot."
     sbe="$(otp_state CRIT1.SECURE_BOOT_ENABLE)"
     if [ "$sbe" = set ]; then
-        echo "CRIT1.SECURE_BOOT_ENABLE is already set — secure boot is already enabled."
-        echo "Nothing to do in P4."
-        exit 0
+        echo "    already set — skipping."
+    else
+        echo "This is the POINT OF NO RETURN. After this burn:"
+        echo "  - only images signed with keys/PicoSignet-boot.pem will boot"
+        echo "  - losing that key means the device can never be updated again"
+        echo "Do NOT proceed unless P1-P3 passed and the key is backed up offline."
+        gate P4 "enable secure boot (CRIT1.SECURE_BOOT_ENABLE)"
+        check_boot_key
+        require_spare_slots_closed
+        burn CRIT1.SECURE_BOOT_ENABLE 1
     fi
-    # FAIL-CLOSED PRECONDITION: never enable secure boot unless a valid boot key
-    # is present. Enabling it with no valid key bricks the device (the bootrom
-    # would reject every image). KEY_VALID is the bootrom's own validity flag.
-    kv="$(otp_state BOOT_FLAGS1.KEY_VALID)"
-    if [ "$kv" != set ]; then
-        echo "REFUSING P4: BOOT_FLAGS1.KEY_VALID = $kv (must be 'set')."
-        echo "Enabling secure boot now would BRICK the device — no valid key to"
-        echo "verify any image. Run P2 first, then re-run P4."
-        echo "Current key state:"
-        picotool otp get "${DEV_SEL[@]}" BOOT_FLAGS1.KEY_VALID BOOTKEY0_0 BOOTKEY0_1 BOOTKEY0_2 BOOTKEY0_3 || true
-        exit 1
+
+    echo
+    echo "(c) Disable debug access (SWD). Secure boot does not close it, and a probe"
+    echo "    can read the device's secrets."
+    dbg="$(otp_state CRIT1.DEBUG_DISABLE)"
+    if [ "$dbg" = set ]; then
+        echo "    already set — skipping."
+    elif [ "$leave_debug_open" -eq 1 ]; then
+        echo "    !!! LEFT OPEN because of --leave-debug-open-not-for-production !!!"
+    else
+        gate P4-DEBUG "disable all debug access (CRIT1.DEBUG_DISABLE)"
+        burn CRIT1.DEBUG_DISABLE 1
     fi
-    echo "Precondition OK: a valid boot key is present (KEY_VALID = set)."
-    echo "P4 is the POINT OF NO RETURN. After this burn:"
-    echo "  - only images signed with keys/PicoSignet-boot.pem will boot"
-    echo "  - losing that key means the device can never be updated again"
-    echo "Do NOT proceed unless P1-P3 passed and the key is backed up offline."
-    gate P4 "enable secure boot (CRIT1.SECURE_BOOT_ENABLE)"
-    picotool otp set CRIT1.SECURE_BOOT_ENABLE 1 "${DEV_SEL[@]}"
+
+    echo
     echo "P4 done. Verify NOW:"
     echo "  1. power-cycle: the signed image must boot"
     echo "  2. 'picosignet status' must show secure boot: true"
     echo "  3. NEGATIVE TEST: an unsigned UF2 must be refused by the bootrom"
+    summary
     ;;
 P5)
+    trap on_exit EXIT
+    expected_bootkey
     require_device
     echo "P5: optional hardening. Each item is gated separately."
     sbe="$(otp_state CRIT1.SECURE_BOOT_ENABLE)"
@@ -296,46 +523,47 @@ P5)
         if [ "$yn" = "y" ]; then
             gate P5-GLITCH "force-arm glitch detectors (CRIT1.GLITCH_DETECTOR_ENABLE/SENS)"
             if [ "$gd_en" != set ]; then
-                picotool otp set CRIT1.GLITCH_DETECTOR_ENABLE 1 "${DEV_SEL[@]}"
+                burn CRIT1.GLITCH_DETECTOR_ENABLE 1
             fi
             if [ "$gd_sens" != set ]; then
-                picotool otp set CRIT1.GLITCH_DETECTOR_SENS 2 "${DEV_SEL[@]}"
+                burn CRIT1.GLITCH_DETECTOR_SENS 2
             fi
         fi
     fi
     echo
-    echo "(b) Disable debug access (SWD). SECURE_DEBUG_DISABLE keeps non-secure"
-    echo "    debug; DEBUG_DISABLE kills all of it."
-    dbg="$(otp_state CRIT1.DEBUG_DISABLE)"
-    if [ "$dbg" = set ]; then
-        echo "    already set — skipping."
-    else
-        printf 'Burn DEBUG_DISABLE? [y/N] '
-        read -r yn
-        if [ "$yn" = "y" ]; then
-            gate P5-DEBUG "disable all debug access (CRIT1.DEBUG_DISABLE)"
-            picotool otp set CRIT1.DEBUG_DISABLE 1 "${DEV_SEL[@]}"
-        fi
-    fi
-    echo
-    echo "(c) Disable the PICOBOOT interface. picotool stops working forever;"
-    echo "    signed-UF2 drag-and-drop via the MSD drive remains. NEVER also"
-    echo "    disable the MSD interface or the device becomes un-updatable."
+    echo "(b) Disable the PICOBOOT interface. picotool can then no longer load, read,"
+    echo "    erase or burn anything over USB: firmware updates are only possible by"
+    echo "    copying a signed UF2 to the BOOTSEL drive. NEVER also disable the MSD"
+    echo "    interface or the device becomes un-updatable."
     pbt="$(otp_state BOOT_FLAGS0.DISABLE_BOOTSEL_USB_PICOBOOT_IFC)"
     if [ "$pbt" = set ]; then
         echo "    already set — skipping."
     else
-        printf 'Burn DISABLE_BOOTSEL_USB_PICOBOOT_IFC? [y/N] '
-        read -r yn
-        if [ "$yn" = "y" ]; then
-            gate P5-PICOBOOT "disable PICOBOOT (BOOT_FLAGS0.DISABLE_BOOTSEL_USB_PICOBOOT_IFC)"
-            picotool otp set BOOT_FLAGS0.DISABLE_BOOTSEL_USB_PICOBOOT_IFC 1 "${DEV_SEL[@]}"
+        # No later run can write OTP after this burn, so P4 has to be complete.
+        otp_field BOOT_FLAGS1.KEY_VALID
+        kv="$FIELD_VALUE"
+        otp_field BOOT_FLAGS1.KEY_INVALID
+        ki="$FIELD_VALUE"
+        bootkey_diff
+        dbg="$(otp_state CRIT1.DEBUG_DISABLE)"
+        if [ "$kv" -ne 1 ] || [ "$ki" -ne $((0xE)) ] || [ -n "$KEY_DIFF" ] || [ "$sbe" != set ] ||
+            [ "$dbg" != set ]; then
+            echo "    NOT offered: P4 is not complete on this unit, and after this burn it"
+            echo "    could never be completed. Run P4 first."
+        else
+            printf 'Burn DISABLE_BOOTSEL_USB_PICOBOOT_IFC? [y/N] '
+            read -r yn
+            if [ "$yn" = "y" ]; then
+                gate P5-PICOBOOT "disable PICOBOOT (BOOT_FLAGS0.DISABLE_BOOTSEL_USB_PICOBOOT_IFC)"
+                burn BOOT_FLAGS0.DISABLE_BOOTSEL_USB_PICOBOOT_IFC 1
+            fi
         fi
     fi
     echo "P5 done."
+    summary
     ;;
 *)
-    sed -n '2,35p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,/^set -euo pipefail$/{/^#/s/^# \{0,1\}//p}' "$0"
     exit 1
     ;;
 esac
