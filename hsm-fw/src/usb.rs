@@ -2,7 +2,7 @@
 //! newline-delimited JSON to the `hsm-core` dispatcher, while driving the
 //! on-board WS2812 status LED from the device state.
 
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::future::ready;
 
 use embassy_executor::Spawner;
 use embassy_futures::join::join;
@@ -15,8 +15,11 @@ use embassy_rp::pio_programs::ws2812::{PioWs2812, PioWs2812Program};
 use embassy_rp::trng::{InterruptHandler as TrngInterruptHandler, Trng};
 use embassy_rp::usb::{Driver, InterruptHandler as UsbInterruptHandler};
 use embassy_rp::Peripherals;
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::signal::Signal;
 use embassy_time::{with_timeout, Duration, Timer};
-use embassy_usb::class::cdc_acm::{CdcAcmClass, ControlChanged, Receiver, Sender, State};
+use embassy_usb::class::cdc_acm::{CdcAcmClass, Receiver, Sender, State};
+use embassy_usb::control::{OutResponse, Recipient, Request, RequestType};
 use embassy_usb::driver::EndpointError;
 use embassy_usb::{Builder, Config};
 use static_cell::StaticCell;
@@ -24,6 +27,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use hsm_core::dispatch::Hsm;
 use hsm_core::lineio::{Event, LineAssembler, TOO_LONG_RESPONSE};
+use hsm_core::port::PortLatch;
 
 use crate::entropy_hal::{boot_noise, TrngEntropy};
 use crate::flash_hal::EmbassyFlash;
@@ -38,44 +42,75 @@ bind_interrupts!(struct Irqs {
 
 const PACKET: usize = 64;
 
-/// Set by [`ResetHandler`] on a USB bus reset, suspend, de-configuration or
-/// bus power loss. The protocol loop
-/// polls and clears it, re-locking a production device rather than relying
-/// only on `session()`'s own `Result` return — a suspend need not error a
-/// pending endpoint read the way a physical unplug or bus reset typically
-/// does, so a device left plugged into a suspended host could otherwise stay
-/// `ProdReady` indefinitely. `docs/THREAT_MODEL.md` and the state-machine
-/// diagram in `hsm_core::state` both document "lock / USB reset / suspend" as
-/// a re-lock trigger; this is what actually implements it.
-static RELOCK_REQUESTED: AtomicBool = AtomicBool::new(false);
+/// When the current opener lost the port: DTR cleared, the port opened again
+/// over it, or a bus event. Written by [`PortHandler`], consumed only by
+/// [`end_opener`].
+static PORT: PortLatch = PortLatch::new();
 
-/// `embassy_usb::Handler` that only observes bus-level events that end a
-/// host's use of the device, to flip [`RELOCK_REQUESTED`]. Registered with the
-/// `Builder` in [`run`].
-struct ResetHandler;
+/// Wakes the session after [`PORT`] latched a drop. The latch is the record;
+/// this only ends a wait.
+static PORT_WAKE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
-impl embassy_usb::Handler for ResetHandler {
-    fn reset(&mut self) {
-        RELOCK_REQUESTED.store(true, Ordering::Relaxed);
+/// CDC PSTN request carrying DTR in bit 0 of `wValue`.
+const SET_CONTROL_LINE_STATE: u8 = 0x22;
+
+/// `embassy_usb::Handler` that only observes what ends a host's use of the
+/// port, as it happens. Registered in [`run`] ahead of the CDC-ACM class:
+/// control requests are offered to handlers in registration order until one
+/// answers, and the class answers this one.
+///
+/// The bus events matter in their own right: a suspend, or the
+/// SET_CONFIGURATION(0) a VM detach or driver unbind sends, clears no DTR, and
+/// embassy-rp's endpoint `read` never fails for them.
+struct PortHandler;
+
+impl PortHandler {
+    fn bus_event(&mut self) {
+        PORT.bus_event();
+        PORT_WAKE.signal(());
     }
-    // A host can hand the device to someone else without a bus reset: a VM
-    // detach or a driver unbind sends SET_CONFIGURATION(0), which resets
-    // neither the bus nor the CDC control state (DTR), so the port-close edge
-    // is never seen either.
+}
+
+impl embassy_usb::Handler for PortHandler {
+    fn control_out(&mut self, req: Request, _data: &[u8]) -> Option<OutResponse> {
+        // Whatever the interface index: a stray one can only cause a relock.
+        if req.request_type == RequestType::Class
+            && req.recipient == Recipient::Interface
+            && req.request == SET_CONTROL_LINE_STATE
+        {
+            // wValue: bit 0 is DTR, bit 1 is RTS.
+            PORT.line_state(req.value & 1 != 0, req.value & 2 != 0);
+            if PORT.dropped() {
+                PORT_WAKE.signal(());
+            }
+        }
+        // Never answer: the CDC-ACM class handles the request.
+        None
+    }
+    fn reset(&mut self) {
+        self.bus_event();
+    }
     fn configured(&mut self, configured: bool) {
         if !configured {
-            RELOCK_REQUESTED.store(true, Ordering::Relaxed);
+            self.bus_event();
         }
     }
     fn enabled(&mut self, enabled: bool) {
         if !enabled {
-            RELOCK_REQUESTED.store(true, Ordering::Relaxed);
+            self.bus_event();
         }
     }
     fn suspended(&mut self, suspended: bool) {
         if suspended {
-            RELOCK_REQUESTED.store(true, Ordering::Relaxed);
+            self.bus_event();
         }
+    }
+}
+
+/// Resolves once a drop is latched; leaves it latched.
+async fn port_lost() {
+    while !PORT.dropped() {
+        PORT_WAKE.wait().await;
     }
 }
 
@@ -151,12 +186,12 @@ pub async fn run(_spawner: Spawner, p: Peripherals) {
         CONTROL_BUF.init([0; 128]),
     );
 
-    let class = CdcAcmClass::new(&mut builder, STATE.init(State::new()), PACKET as u16);
-    // Split so the session can wait on DTR/RTS changes alongside reads.
-    let (mut tx, mut rx, mut ctl) = class.split_with_control();
+    // Before the class, so that it sees control requests first.
+    static PORT_HANDLER: StaticCell<PortHandler> = StaticCell::new();
+    builder.handler(PORT_HANDLER.init(PortHandler));
 
-    static RESET_HANDLER: StaticCell<ResetHandler> = StaticCell::new();
-    builder.handler(RESET_HANDLER.init(ResetHandler));
+    let class = CdcAcmClass::new(&mut builder, STATE.init(State::new()), PACKET as u16);
+    let (mut tx, mut rx) = class.split();
 
     let mut usb = builder.build();
 
@@ -198,13 +233,10 @@ pub async fn run(_spawner: Spawner, p: Peripherals) {
 
         loop {
             rx.wait_connection().await;
-            let _ = session(&mut tx, &mut rx, &mut ctl, &mut hsm, &mut led).await;
-            // The connection just dropped for some reason (unplug, bus reset,
-            // an I/O error) — a production device must not stay unlocked once
-            // the host that unlocked it is gone. Also clear the flag so a
-            // suspend that fires without ever erroring `session` (handled
-            // inline inside it) doesn't leave a stale relock pending forever.
-            RELOCK_REQUESTED.store(false, Ordering::Relaxed);
+            let _ = session(&mut tx, &mut rx, &mut hsm, &mut led).await;
+            // The connection just dropped for some reason (unplug, an I/O error,
+            // a write timeout): a production device must not stay unlocked once
+            // the host that unlocked it is gone.
             hsm.relock_on_transport_reset();
             led.set_state(hsm.state()).await;
         }
@@ -213,101 +245,95 @@ pub async fn run(_spawner: Spawner, p: Peripherals) {
     join(usb_fut, proto_fut).await;
 }
 
+/// Time for the USB stack to handle what arrived while a request ran.
+/// `process_line` blocks the executor, so a close made meanwhile is still
+/// waiting in the controller; this covers several full-speed frames.
+const EVENT_SETTLE: Duration = Duration::from_millis(5);
+
+/// Serve one configured connection.
+///
+/// Whoever loses the port (see [`PORT`]) is ended by [`end_opener`], which
+/// relocks, so that nobody inherits an unlock, a half-sent line or the rest of
+/// a reply (a packet already queued in the IN endpoint cannot be withdrawn):
+///
+/// 1. A line is processed only if no drop is latched: it is checked with no
+///    await between the check and `process_line`.
+/// 2. After `process_line`, pending USB events are handled, and no reply byte
+///    is sent if one of them was a drop.
+/// 3. A reply is checked against the latch around every packet, and a blocked
+///    packet write ends as soon as a drop is latched.
+/// 4. While waiting for input a drop ends the opener at once.
+/// 5. A requested bootloader reboot is carried out only after the whole reply
+///    was handed to the endpoint with no drop latched. Every other way out
+///    reaches `relock_on_transport_reset`, which cancels it.
+///
+/// The session itself keeps running: the host may reopen the port. In dev mode
+/// there is nothing to relock; only a pending reboot is cancelled.
 async fn session<'c, 't, 'f, 'l>(
     tx: &mut Sender<'c, Driver<'c, USB>>,
     rx: &mut Receiver<'c, Driver<'c, USB>>,
-    ctl: &mut ControlChanged<'c>,
     hsm: &mut Hsm<TrngEntropy<'t>, EmbassyClock, EmbassyFlash<'f>>,
     led: &mut StatusLed<'l>,
 ) -> Result<(), EndpointError> {
     let mut asm = LineAssembler::new();
     // Packets and lines carry PINs: wiped after use and when the session ends.
     let mut packet = Zeroizing::new([0u8; PACKET]);
-    let mut port = PortState::new(rx.dtr());
     loop {
-        // Wait for either a packet or a control-line change (DTR/RTS/line
-        // coding). Dropping the pending `read_packet` future when the control
-        // branch wins cannot lose data: the embassy-rp OUT endpoint `read`
+        // The drop is polled first. Dropping the pending `read_packet` future
+        // when it wins cannot lose data: the embassy-rp OUT endpoint `read`
         // is one `poll_fn` that stays Pending until the hardware buffer holds
         // a packet, and everything after it (copying out, re-arming the
-        // buffer) is synchronous with no further await. A packet that arrives
-        // stays in the endpoint buffer, un-acknowledged, until the next
-        // `read_packet` call picks it up, and `packet` is only written once
-        // the read has completed.
-        let n = match select(rx.read_packet(&mut packet[..]), ctl.control_changed()).await {
-            Either::First(r) => r?,
-            Either::Second(()) => {
-                if port.update(rx.dtr()) {
-                    end_opener(&mut asm, hsm, led).await;
-                }
+        // buffer) is synchronous with no further await.
+        let n = match select(port_lost(), rx.read_packet(&mut packet[..])).await {
+            Either::First(()) => {
+                end_opener(&mut asm, rx, hsm, led).await;
                 continue;
             }
+            Either::Second(r) => r?,
         };
-        if port.closed {
-            // Bytes still in flight from an opener that has since closed the
-            // port. They must not become the start of the next opener's line.
-            continue;
-        }
-        for &b in &packet[..n] {
+        // Bytes from an opener that has since closed the port must not become
+        // the start of the next opener's line.
+        let used = if PORT.closed() { 0 } else { n };
+        for &b in &packet[..used] {
             match asm.push(b) {
                 Some(Event::Line(line)) => {
                     let line = Zeroizing::new(line);
-                    // A host that closed the port drops DTR; do not serve the
-                    // next request in the state the previous opener left, and
-                    // drop this line, which may hold bytes from both sides of
-                    // the close. Residual window: a close+reopen that
-                    // completes entirely inside one blocking `process_line`
-                    // (DTR low then high again before this check) is not
-                    // observed.
-                    if port.update(rx.dtr()) {
-                        end_opener(&mut asm, hsm, led).await;
-                        break;
-                    }
-                    // A suspend need not error the endpoint the way a reset or
-                    // unplug typically does, so this session might still be
-                    // "connected" per `wait_connection` — catch it here too,
-                    // before honoring the next request, rather than only
-                    // after the connection eventually drops.
-                    if RELOCK_REQUESTED.swap(false, Ordering::Relaxed) {
-                        hsm.relock_on_transport_reset();
-                    }
                     led.busy().await;
                     hsm.set_heap_free(crate::heap_free() as u64);
+                    // Invariant 1.
+                    if PORT.take_dropped() {
+                        end_opener(&mut asm, rx, hsm, led).await;
+                        break;
+                    }
                     let resp = hsm.process_line(&line);
                     led.set_state(hsm.state()).await;
-                    // Consume the request before the write: if the ack cannot
-                    // be delivered the session ends here, and a flag left set
-                    // would reboot on a later opener's request instead.
-                    let reboot = hsm.take_reboot_requested();
-                    write_framed(tx, &resp).await?;
-                    if reboot {
-                        // SRAM survives the ROM reboot, and until PICOBOOT is
-                        // disabled the bootloader will read it out for anyone
-                        // on the bus: drop the live CA key and KEK first.
-                        hsm.relock_on_transport_reset();
+                    // Invariant 2; `write_framed` does the checking.
+                    Timer::after(EVENT_SETTLE).await;
+                    if write_framed(tx, &resp).await? == Reply::Dropped {
+                        end_opener(&mut asm, rx, hsm, led).await;
+                        break;
+                    }
+                    // Invariant 5: no await since `write_framed` last checked.
+                    if hsm.take_reboot_requested() {
                         led.set_state(hsm.state()).await;
-                        // Let the ack drain to the host, then reset to BOOTSEL.
+                        // Let the ack drain to the host, then wipe SRAM and
+                        // reset to BOOTSEL.
                         Timer::after_millis(80).await;
-                        // RP2350 bootrom reboot (datasheet §5.4.8.24):
-                        // REBOOT_TYPE_BOOTSEL (0x0002) | NO_RETURN_ON_SUCCESS (0x0100).
-                        // The ROM resets through the watchdog after `delay_ms`,
-                        // so the delay must not be 0: a watchdog loaded with 0
-                        // never fires, and with NO_RETURN_ON_SUCCESS the ROM
-                        // then spins forever with USB still attached (seen on
-                        // hardware). 10 ms is what pico-sdk's
-                        // `rom_reset_usb_boot` passes. With
-                        // NO_RETURN_ON_SUCCESS this returns only on failure
-                        // (non-zero bootrom error code).
-                        if embassy_rp::rom_data::reboot(0x0102, 10, 0, 0) != 0 {
-                            // A failed BOOTSEL reboot is deliberately not fatal:
-                            // keep serving requests in the current state rather
-                            // than resetting or hanging. The host sees the ack
-                            // but no BOOTSEL drive and can retry.
-                        }
+                        crate::scrub::scrub_and_reboot_to_bootsel();
+                    }
+                    if hsm.drbg_should_reseed() {
+                        // A failed reseed leaves the generator as it was and
+                        // the draw count high, so the next request retries it.
+                        // Key generation reseeds itself and fails closed.
+                        let _ = hsm.reseed();
                     }
                 }
                 Some(Event::TooLong) => {
-                    write_framed(tx, TOO_LONG_RESPONSE).await?;
+                    let reply = write_framed(tx, TOO_LONG_RESPONSE).await?;
+                    if reply == Reply::Dropped {
+                        end_opener(&mut asm, rx, hsm, led).await;
+                        break;
+                    }
                 }
                 None => {}
             }
@@ -316,67 +342,80 @@ async fn session<'c, 't, 'f, 'l>(
     }
 }
 
-/// DTR as last seen. Linux and most terminal stacks drop DTR when the last
-/// process closes the tty, so a falling edge marks the end of one opener.
-/// Hosts that never assert DTR never produce an edge and are served as before.
-struct PortState {
-    dtr: bool,
-    /// Set from a falling edge until DTR rises again: nobody has the port open.
-    closed: bool,
-}
-
-impl PortState {
-    fn new(dtr: bool) -> Self {
-        Self { dtr, closed: false }
-    }
-
-    /// Record the current DTR level; true on a falling edge.
-    fn update(&mut self, dtr: bool) -> bool {
-        let fell = self.dtr && !dtr;
-        if fell {
-            self.closed = true;
-        }
-        if dtr {
-            self.closed = false;
-        }
-        self.dtr = dtr;
-        fell
-    }
-}
-
-/// The opener closed the port: relock, so the next opener does not inherit
-/// its unlock, and forget any half-received line. The session keeps running:
-/// the host may reopen the port. In dev mode there is nothing to relock;
-/// `relock_on_transport_reset` only drops a pending bootloader reboot there.
-async fn end_opener(
+/// The opener lost the port: relock, forget its half-received line and any
+/// packet of its still waiting.
+async fn end_opener<'c>(
     asm: &mut LineAssembler,
+    rx: &mut Receiver<'c, Driver<'c, USB>>,
     hsm: &mut Hsm<TrngEntropy<'_>, EmbassyClock, EmbassyFlash<'_>>,
     led: &mut StatusLed<'_>,
 ) {
-    *asm = LineAssembler::new();
+    // No await from here to the LED: handlers run only at an await, so a drop
+    // latched later is a new one and ends the next opener.
+    PORT.take_dropped();
     hsm.relock_on_transport_reset();
+    // Dropping the old assembler wipes it.
+    *asm = LineAssembler::new();
+    // A packet already in the buffer may be the old opener's. One poll, so this
+    // never waits; a new opener that wrote this early has to retry.
+    let mut stale = Zeroizing::new([0u8; PACKET]);
+    // The bytes are discarded, and an endpoint error shows again on the next
+    // read.
+    let _ = select(rx.read_packet(&mut stale[..]), ready(())).await;
     led.set_state(hsm.state()).await;
 }
 
-/// Write `resp` followed by a newline, in <=64-byte USB packets.
+/// How [`write_framed`] ended.
+#[derive(PartialEq, Eq)]
+enum Reply {
+    /// Every packet was handed to the endpoint and no drop is latched.
+    Sent,
+    /// The opener lost the port; the rest of the reply must not be sent.
+    Dropped,
+}
+
+/// Write `resp` followed by a newline, in <=64-byte USB packets, stopping as
+/// soon as the port is lost.
 async fn write_framed<'d>(
     class: &mut Sender<'d, Driver<'d, USB>>,
     resp: &[u8],
-) -> Result<(), EndpointError> {
+) -> Result<Reply, EndpointError> {
     let mut buf = [0u8; PACKET];
     let mut idx = 0;
     for &b in resp.iter().chain(core::iter::once(&b'\n')) {
         buf[idx] = b;
         idx += 1;
         if idx == PACKET {
-            write_packet_timeout(class, &buf).await?;
+            if send_packet(class, &buf).await? == Reply::Dropped {
+                return Ok(Reply::Dropped);
+            }
             idx = 0;
         }
     }
     if idx > 0 {
-        write_packet_timeout(class, &buf[..idx]).await?;
+        return send_packet(class, &buf[..idx]).await;
     }
-    Ok(())
+    // The reply ended on a full packet. A bulk transfer ends at a short one, so
+    // without an empty packet the host keeps waiting and holds back the tail
+    // of the reply until the next one arrives.
+    send_packet(class, &[]).await
+}
+
+/// One IN packet, not started if a drop is latched, abandoned if one is
+/// latched while it waits, and reported as [`Reply::Dropped`] if one is latched
+/// by the time it is queued. Abandoning is safe: see [`write_packet_timeout`].
+async fn send_packet<'d>(
+    class: &mut Sender<'d, Driver<'d, USB>>,
+    data: &[u8],
+) -> Result<Reply, EndpointError> {
+    if let Either::Second(r) = select(port_lost(), write_packet_timeout(class, data)).await {
+        r?;
+    }
+    Ok(if PORT.dropped() {
+        Reply::Dropped
+    } else {
+        Reply::Sent
+    })
 }
 
 /// Longest a single IN packet may stay unacknowledged before the host is
@@ -388,7 +427,7 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 /// timeout this returns `EndpointError::Disabled` ("endpoint not usable"), so
 /// the session ends and the end-of-session relock runs. Cancelling the write
 /// is safe: the embassy-rp IN endpoint `write` only touches the hardware
-/// buffer after its wait completes, and the session is torn down afterwards.
+/// buffer after its wait completes.
 async fn write_packet_timeout<'d>(
     class: &mut Sender<'d, Driver<'d, USB>>,
     data: &[u8],

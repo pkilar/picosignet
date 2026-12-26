@@ -1,0 +1,29 @@
+# Host-side tests of the firmware's USB session logic (hsm-fw/src/usb.rs): the
+# real file, the real embassy-usb stack and CDC-ACM class, a scripted USB
+# controller, and hsm-core over its in-memory HAL. Run with ./run.sh.
+[package]
+name = "usb-session"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Not a member of the firmware workspace: it replaces embassy-rp,
+# embassy-time and embassy-executor with the stand-ins below.
+[workspace]
+
+[dependencies]
+hsm-core = { path = "../../hsm-core", features = ["std"] }
+embassy-rp = { path = "stub-rp" }
+embassy-time = { path = "stub-time" }
+embassy-executor = { path = "stub-exec" }
+embassy-usb = { version = "0.4", default-features = false }
+embassy-usb-driver = "0.1"
+embassy-sync = "0.6"
+embassy-futures = "0.1"
+static_cell = "2"
+zeroize = "1"
+critical-section = { version = "1", features = ["std"] }
+serde_json = "1"
+
+[profile.release]
+debug = false

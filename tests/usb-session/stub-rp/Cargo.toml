@@ -1,0 +1,6 @@
+[package]
+name = "embassy-rp"
+version = "0.0.0"
+edition = "2021"
+[dependencies]
+embassy-usb-driver = "0.1"
