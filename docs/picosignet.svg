@@ -67,7 +67,7 @@
   </g>
 
   <!-- ===================== DEVICE ===================== -->
-  <text x="564" y="150" fill="#5b6478" font-size="13" font-weight="700" letter-spacing="1.5">THE DEVICE — RP2350 USB KEY (Waveshare RP2350-One)</text>
+  <text x="564" y="150" fill="#5b6478" font-size="13" font-weight="700" letter-spacing="1.5">THE DEVICE — RP2350 USB KEY</text>
   <rect x="560" y="162" width="600" height="372" rx="18" fill="url(#dev)" stroke="#c7ccf6" stroke-width="1.5" filter="url(#sh)"/>
   <!-- status LED -->
   <circle cx="1132" cy="190" r="7" fill="#15924f"/>

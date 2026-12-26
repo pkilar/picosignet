@@ -13,6 +13,10 @@ default = ["legacy-v2-records"]
 # migrate them at the next unlock. Build with --no-default-features once every
 # device reports no `legacyRecords` (docs/FLASH_LAYOUT.md).
 legacy-v2-records = ["hsm-core/legacy-v2-records"]
+# The board. Without a board feature the firmware is built for the Waveshare
+# RP2350-One, so --no-default-features does not change the board. The boards
+# differ in the pin of the status LED (src/led.rs).
+board-tenstar-rp2350-usb = []
 
 [dependencies]
 hsm-core = { path = "../hsm-core", default-features = false }

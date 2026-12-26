@@ -1,7 +1,7 @@
 //! `FlashStore` over the RP2350's QSPI flash (Embassy blocking driver).
 //!
-//! The seven HSM regions map to fixed offsets in the last sectors of the 4 MiB
-//! flash, kept out of the firmware's FLASH region by `memory.x`. Blocking flash
+//! The seven HSM regions map to fixed offsets in the last sectors of the first
+//! 4 MiB of flash, kept out of the firmware's FLASH region by `memory.x`. Blocking flash
 //! ops run the bootrom routines from RAM with interrupts masked; the device
 //! processes one request at a time, so a multi-hundred-millisecond erase never
 //! races a signing operation.
@@ -11,7 +11,9 @@ use embassy_rp::peripherals::FLASH;
 use hsm_core::hal::{FlashStore, HalError, Region, SECTOR_LEN};
 use zeroize::Zeroizing;
 
-/// Total flash size on the Waveshare RP2350-One (4 MiB).
+/// The part of the flash the firmware uses: 4 MiB. That is the whole chip on
+/// the Waveshare RP2350-One and the first quarter of the Tenstar RP2350-USB's
+/// 16 MiB, the rest of which is never read or written.
 const FLASH_SIZE: usize = 4 * 1024 * 1024;
 
 // Region base offsets from the start of flash. Must match memory.x and

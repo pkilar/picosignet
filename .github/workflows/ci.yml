@@ -67,6 +67,8 @@ jobs:
       - run: cargo build -p hsm-fw --target thumbv8m.main-none-eabihf --release
       # The build for a fleet with no version 2 flash records left.
       - run: cargo clippy -p hsm-fw --target thumbv8m.main-none-eabihf --no-default-features -- -D warnings
+      # The second supported board: the status LED is on another pin.
+      - run: cargo clippy -p hsm-fw --target thumbv8m.main-none-eabihf --features board-tenstar-rp2350-usb -- -D warnings
 
   # The firmware's USB session logic (hsm-fw/src/usb.rs) run on the host over
   # a scripted USB controller: relock on port close, reopen, suspend and reset,

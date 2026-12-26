@@ -195,7 +195,12 @@ pub async fn run(_spawner: Spawner, p: Peripherals) {
 
     let mut usb = builder.build();
 
-    // Status LED: WS2812 on GPIO16 (PIO0/SM0, DMA0) — Waveshare RP2350-One.
+    // Status LED: one WS2812 (PIO0/SM0, DMA0). Its data pin is what differs
+    // between the supported boards (led.rs).
+    #[cfg(not(feature = "board-tenstar-rp2350-usb"))]
+    let led_pin = p.PIN_16; // Waveshare RP2350-One
+    #[cfg(feature = "board-tenstar-rp2350-usb")]
+    let led_pin = p.PIN_22; // Tenstar RP2350-USB
     let Pio {
         mut common, sm0, ..
     } = Pio::new(p.PIO0, Irqs);
@@ -204,7 +209,7 @@ pub async fn run(_spawner: Spawner, p: Peripherals) {
         &mut common,
         sm0,
         p.DMA_CH0,
-        p.PIN_16,
+        led_pin,
         &ws_program,
     ));
 

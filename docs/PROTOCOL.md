@@ -348,8 +348,9 @@ remove the old `ssh-ed25519` CA line once certificates it signed have expired
 
 ## Status LED
 
-The on-board WS2812 (the firmware targets the Waveshare RP2350-One: data
-GPIO16, no power-enable pin) shows the device state at a glance:
+The on-board WS2812 (data on GPIO16 on the Waveshare RP2350-One and on GPIO22
+on the Tenstar RP2350-USB; no power-enable pin) shows the device state at a
+glance:
 
 | State                | Color                                                                               |
 | -------------------- | ----------------------------------------------------------------------------------- |

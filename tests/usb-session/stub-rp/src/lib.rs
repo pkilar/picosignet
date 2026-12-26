@@ -49,12 +49,14 @@ pub mod peripherals {
     pub struct FLASH;
     pub struct PIN_15;
     pub struct PIN_16;
+    pub struct PIN_22;
     pub struct DMA_CH0;
 }
 #[allow(non_snake_case)]
 pub struct Peripherals {
     pub PIN_15: peripherals::PIN_15,
     pub PIN_16: peripherals::PIN_16,
+    pub PIN_22: peripherals::PIN_22,
     pub DMA_CH0: peripherals::DMA_CH0,
     pub USB: peripherals::USB,
     pub PIO0: peripherals::PIO0,

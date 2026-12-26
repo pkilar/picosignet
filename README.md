@@ -19,8 +19,8 @@ The build leans on the RP2350's security hardware: keys are generated from the
 hardware TRNG, both wrapping keys are bound to a per-device secret locked in
 on-die OTP (a flash chip-off dump alone cannot recover the CA key), voltage
 glitch detectors are armed at boot, and production devices can burn signed-boot
-enforcement so only project-signed firmware ever runs. Target board: Waveshare
-RP2350-One (4 MiB flash, WS2812 status LED on GPIO16).
+enforcement so only project-signed firmware ever runs. It runs on the Waveshare
+RP2350-One and the Tenstar RP2350-USB (see [Boards](#boards)).
 
 Two operating modes:
 
@@ -71,6 +71,22 @@ SSH user certificates, signed by a CA whose private half is sealed in hardware.
 | `tests/usb-session/`  | the firmware's USB session logic (`hsm-fw/src/usb.rs`) run on the host over a scripted USB controller                                                              |
 | `tests/provision/`    | the provisioning script run against a stand-in `picotool` that models the OTP rows                                                                                 |
 | `docs/`               | [`PROTOCOL.md`](docs/PROTOCOL.md), [`FLASH_LAYOUT.md`](docs/FLASH_LAYOUT.md), [`THREAT_MODEL.md`](docs/THREAT_MODEL.md), [`PROVISIONING.md`](docs/PROVISIONING.md) |
+
+## Boards
+
+The firmware runs on two RP2350A USB-stick boards. They differ in the pin of
+the WS2812 status LED, so the board is chosen when the firmware is built:
+
+| Board                | Build                               | Status LED       | Flash  |
+| -------------------- | ----------------------------------- | ---------------- | ------ |
+| Waveshare RP2350-One | `make uf2` (the default)            | WS2812 on GPIO16 | 4 MiB  |
+| Tenstar RP2350-USB   | `make uf2 BOARD=tenstar-rp2350-usb` | WS2812 on GPIO22 | 16 MiB |
+
+`BOARD` goes with every firmware target (`uf2`, `uf2-signed`, `flash-uf2`,
+`flash-uf2-signed`, `flash`). The rest is the same on both boards: the flash
+layout (only the first 4 MiB are used), the recovery strap on GPIO15, the USB
+identity and the provisioning steps. An image built for the other board does
+not show the device state on the LED.
 
 ## Build & test
 

@@ -10,6 +10,19 @@ FW_BIN    := target/$(FW_TARGET)/release/hsm-fw
 # leaves out the reader for version 2 flash records (docs/FLASH_LAYOUT.md).
 FW_CARGO_FLAGS ?=
 
+# The board the firmware is built for: waveshare-rp2350-one (the default) or
+# tenstar-rp2350-usb. They differ in the pin of the status LED (README.md,
+# "Boards"). Give it to every firmware target, e.g.
+# `make flash-uf2-signed BOARD=tenstar-rp2350-usb`.
+BOARD ?= waveshare-rp2350-one
+ifeq ($(BOARD),waveshare-rp2350-one)
+FW_BOARD_FLAGS :=
+else ifeq ($(BOARD),tenstar-rp2350-usb)
+FW_BOARD_FLAGS := --features board-tenstar-rp2350-usb
+else
+$(error BOARD is '$(BOARD)': use waveshare-rp2350-one or tenstar-rp2350-usb)
+endif
+
 # Boot-signing material for production secure boot (gitignored; see
 # docs/PROVISIONING.md). Losing the key bricks updates on burned devices.
 KEYS_DIR := keys
@@ -40,12 +53,14 @@ clippy:
 	cargo clippy --workspace --exclude hsm-fw -- -D warnings
 	cargo clippy -p hsm-fw --target $(FW_TARGET) -- -D warnings
 	cargo clippy -p hsm-fw --target $(FW_TARGET) --no-default-features -- -D warnings
+	cargo clippy -p hsm-fw --target $(FW_TARGET) --features board-tenstar-rp2350-usb -- -D warnings
 
 # ---- Firmware -------------------------------------------------------------
 
 .PHONY: build-fw
 build-fw:             ## cross-build the RP2350 firmware (release)
-	cargo build -p hsm-fw --target $(FW_TARGET) --release $(FW_CARGO_FLAGS)
+	cargo build -p hsm-fw --target $(FW_TARGET) --release $(FW_BOARD_FLAGS) $(FW_CARGO_FLAGS)
+	@echo "Firmware built for the board: $(BOARD)"
 
 .PHONY: uf2
 uf2: build-fw         ## produce an (unsigned) UF2 for BOOTSEL flashing
@@ -84,7 +99,7 @@ flash-uf2-signed: uf2-signed  ## flash the SIGNED image over picoboot (required 
 
 .PHONY: flash
 flash: build-fw       ## flash an attached probe via probe-rs
-	cargo run -p hsm-fw --target $(FW_TARGET) --release $(FW_CARGO_FLAGS)
+	cargo run -p hsm-fw --target $(FW_TARGET) --release $(FW_BOARD_FLAGS) $(FW_CARGO_FLAGS)
 
 # ---- Go host --------------------------------------------------------------
 

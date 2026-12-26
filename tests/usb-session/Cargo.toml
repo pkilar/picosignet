@@ -11,6 +11,10 @@ publish = false
 # embassy-time and embassy-executor with the stand-ins below.
 [workspace]
 
+[features]
+# The firmware's board feature: usb.rs names it where it picks the LED pin.
+board-tenstar-rp2350-usb = []
+
 [dependencies]
 hsm-core = { path = "../../hsm-core", features = ["std"] }
 embassy-rp = { path = "stub-rp" }
