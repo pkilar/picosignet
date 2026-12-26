@@ -283,8 +283,16 @@ func SignerLine(line []byte) ([]byte, error) {
 		return nil, fmt.Errorf("%s: %w", variant, err)
 	}
 
+	// variant is a key of signerBodies. It is marshaled all the same, so that
+	// the line is one object whatever that table comes to hold.
+	name, err := json.Marshal(variant)
+	if err != nil {
+		return nil, err
+	}
 	var out bytes.Buffer
-	out.WriteString(`{"` + variant + `":`)
+	out.WriteByte('{')
+	out.Write(name)
+	out.WriteByte(':')
 	// Compact drops whitespace without escaping HTML, so string values reach
 	// the device byte for byte.
 	if err := json.Compact(&out, body); err != nil {
