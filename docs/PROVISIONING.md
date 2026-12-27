@@ -1,7 +1,11 @@
 # Provisioning & deployment
 
 End-to-end setup, from a blank board to `ssh-cert-api` signing through the
-device. Target hardware: Waveshare RP2350-One (RP2350A, 4 MiB flash).
+device. Target hardware: Waveshare RP2350-One or Tenstar RP2350-USB (both
+RP2350A; see "Boards" in the README). The `make` commands below build for the
+Waveshare board. For the Tenstar board add `BOARD=tenstar-rp2350-usb` to each
+firmware command (`make uf2`, `make uf2-signed`, `make flash-uf2-signed`, ...),
+also before a provisioning stage that flashes the signed image.
 
 ## 0. Build & flash the firmware
 
@@ -389,7 +393,7 @@ nothing else about the device changes.
 
 ## Status LED
 
-The WS2812 on GPIO16 mirrors the device state machine, so the current state is
+The on-board WS2812 mirrors the device state machine, so the current state is
 visible at a glance:
 
 | LED     | State                                                                                        |

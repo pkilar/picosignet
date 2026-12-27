@@ -1,9 +1,16 @@
 //! WS2812 (NeoPixel) status LED.
 //!
-//! Wiring is for the Waveshare RP2350-One: a single WS2812 on GPIO16, powered
-//! directly (no enable pin). The data line is driven by PIO0/SM0 via embassy-rp's
-//! WS2812 program (DMA-backed). The colors map the device state machine so the
-//! key is glanceable without a host:
+//! Both supported boards carry a single WS2812, powered directly (no enable
+//! pin). Only its data pin differs, and the board is chosen at build time:
+//!
+//! | Board                | cargo feature              | Data pin |
+//! |----------------------|----------------------------|----------|
+//! | Waveshare RP2350-One | none (the default)         | GPIO16   |
+//! | Tenstar RP2350-USB   | `board-tenstar-rp2350-usb` | GPIO22   |
+//!
+//! The data line is driven by PIO0/SM0 via embassy-rp's WS2812 program
+//! (DMA-backed). The colors map the device state machine so the key is
+//! glanceable without a host:
 //!
 //! | State          | Color  |
 //! |----------------|--------|

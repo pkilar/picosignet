@@ -1,6 +1,8 @@
-/* RP2350 flash/RAM layout for PicoSignet (Waveshare RP2350-One, 4 MiB QSPI flash).
+/* RP2350 flash/RAM layout for PicoSignet. It covers the first 4 MiB of the QSPI
+ * flash: the whole chip on the Waveshare RP2350-One, and a quarter of the
+ * Tenstar RP2350-USB's 16 MiB, the rest of which is unused.
  *
- * The last eight 4 KiB sectors of the 4 MiB flash are carved out of the FLASH
+ * The last eight 4 KiB sectors of those 4 MiB are carved out of the FLASH
  * region so firmware code/rodata can never grow into the persistent HSM state.
  * The linker errors if the binary exceeds the firmware region — a hard ceiling
  * that protects the config/key/counter sectors. See docs/FLASH_LAYOUT.md.

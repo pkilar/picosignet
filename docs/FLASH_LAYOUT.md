@@ -1,12 +1,17 @@
 # Flash & OTP layout
 
-Persistent HSM state lives in two places on the Waveshare RP2350-One:
+Persistent HSM state lives in two places:
 
-- the last eight 4 KiB sectors of the 4 MiB **QSPI flash** (records below) —
+- the last eight 4 KiB sectors of the first 4 MiB of the **QSPI flash**
+  (records below) —
   external, dumpable, holds ciphertext, public data, retry state, and a
   persisted trusted-time floor;
 - two pages of the RP2350's on-die **OTP** — holds the per-device wrapping
   secret that makes the flash records chip-bound.
+
+The layout is the same on both supported boards. The flash of the Waveshare
+RP2350-One is 4 MiB. That of the Tenstar RP2350-USB is 16 MiB: the firmware
+uses its first 4 MiB and never reads or writes the rest.
 
 `memory.x` carves the HSM sectors out of the firmware's `FLASH` region so code
 can never grow into them — the linker errors if the binary exceeds the firmware

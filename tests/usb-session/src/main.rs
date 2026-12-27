@@ -104,6 +104,7 @@ impl Dev {
         let p = embassy_rp::Peripherals {
             PIN_15: PIN_15,
             PIN_16: PIN_16,
+            PIN_22: PIN_22,
             DMA_CH0: DMA_CH0,
             USB: USB,
             PIO0: PIO0,
