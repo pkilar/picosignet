@@ -10,8 +10,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"slices"
+	"reflect"
 	"strings"
+
+	"github.com/pkilar/cerberus/messages"
 )
 
 // Envelope is the top-level request as the device sees it: a management `hsm`
@@ -156,6 +158,13 @@ type Status struct {
 	GlitchArmed    bool   `json:"glitchArmed"`
 	SecureBoot     bool   `json:"secureBoot"`
 	GlitchReset    bool   `json:"glitchReset"`
+	// PhysicalRecovery is set when the device booted with the recovery strap
+	// (GPIO15) low, which waives the PIN for reset and reflashing.
+	PhysicalRecovery bool `json:"physicalRecovery"`
+	// LegacyRecords is set while the device serves a flash record written by
+	// firmware that did not authenticate its records. The first successful
+	// unlock rewrites them.
+	LegacyRecords bool `json:"legacyRecords"`
 }
 
 type SelfTestResp struct {
@@ -177,9 +186,14 @@ func (r *Request) Marshal() ([]byte, error) {
 	return json.Marshal(Envelope{Hsm: r})
 }
 
-// signerVariants are the cerberus signer-path request variants (the fields of
-// messages.Request), in the order SignerLine writes them.
-var signerVariants = [...]string{"loadKeySigner", "signSshKey", "ping", "getEnclaveMetrics"}
+// signerBodies maps each cerberus signer-path variant (the fields of
+// messages.Request) to the type of its body.
+var signerBodies = map[string]reflect.Type{
+	"loadKeySigner":     reflect.TypeFor[messages.LoadKeySignerRequest](),
+	"signSshKey":        reflect.TypeFor[messages.EnclaveSigningRequest](),
+	"ping":              reflect.TypeFor[messages.PingRequest](),
+	"getEnclaveMetrics": reflect.TypeFor[messages.GetEnclaveMetricsRequest](),
+}
 
 // ErrManagementLine reports a request line with a top-level key that is, or
 // could be read as, the `hsm` management variant.
@@ -192,12 +206,13 @@ var ErrManagementLine = errors.New("request has an hsm key")
 // The device parses requests with serde, which disagrees with encoding/json on
 // some input. serde fills a struct from a JSON array by field position, and it
 // matches keys exactly where encoding/json ignores case and lets the last of
-// two equal keys win. So asking encoding/json whether `hsm` is set does not say
-// what the device will run. SignerLine requires one JSON object. It refuses any
-// key equal to "hsm" in any letter case, whatever its value, and a signer-path
-// key that appears twice, as serde does. It then rebuilds the line from the
-// signer-path variants alone and drops other keys, which the device ignores
-// anyway.
+// two equal keys win. So asking encoding/json what a line says does not say
+// what the device will run. SignerLine accepts one JSON object naming exactly
+// one signer variant, whose body is an object, with every key at every level
+// spelled exactly as the field it sets and given once. A key it does not know
+// is refused, never dropped: a misspelt critical_options would otherwise yield
+// a certificate without the restriction. A key equal to "hsm" in any letter
+// case is reported as ErrManagementLine, whatever else is wrong with the line.
 func SignerLine(line []byte) ([]byte, error) {
 	dec := json.NewDecoder(bytes.NewReader(line))
 	tok, err := dec.Token()
@@ -207,10 +222,13 @@ func SignerLine(line []byte) ([]byte, error) {
 	if tok != json.Delim('{') {
 		return nil, errors.New("request must be a JSON object")
 	}
-	var kept [len(signerVariants)]json.RawMessage
-	// Values that are dropped all decode into one reused buffer, so a line
-	// padded with unknown keys costs no more than its length.
-	var dropped json.RawMessage
+	var variant string
+	var body json.RawMessage
+	// Values of refused keys all decode into one reused buffer, so a line
+	// padded with them costs no more than its length. The first fault is held
+	// back until every key has been checked for "hsm".
+	var skipped json.RawMessage
+	var fault error
 	for dec.More() {
 		tok, err := dec.Token()
 		if err != nil {
@@ -223,12 +241,20 @@ func SignerLine(line []byte) ([]byte, error) {
 		if strings.EqualFold(key, "hsm") {
 			return nil, ErrManagementLine
 		}
-		dst := &dropped
-		if i := slices.Index(signerVariants[:], key); i >= 0 {
-			if kept[i] != nil {
-				return nil, fmt.Errorf("duplicate key %q", key)
-			}
-			dst = &kept[i]
+		dst := &skipped
+		var keyFault error
+		switch {
+		case signerBodies[key] == nil:
+			keyFault = fmt.Errorf("unknown field %.64q", key)
+		case variant == "":
+			variant, dst = key, &body
+		case variant == key:
+			keyFault = fmt.Errorf("duplicate key %q", key)
+		default:
+			keyFault = errors.New("request names more than one operation")
+		}
+		if fault == nil {
+			fault = keyFault
 		}
 		if err := dec.Decode(dst); err != nil {
 			return nil, parseError(err)
@@ -242,25 +268,106 @@ func SignerLine(line []byte) ([]byte, error) {
 	if _, err := dec.Token(); err != io.EOF {
 		return nil, errors.New("unexpected data after the request object")
 	}
+	switch {
+	case fault != nil:
+		return nil, fault
+	case variant == "":
+		return nil, errors.New("request names no operation")
+	case body[0] != '{':
+		return nil, fmt.Errorf("%s must be a JSON object", variant)
+	}
+	fields := json.NewDecoder(bytes.NewReader(body))
+	// Numbers are the device's business, however large.
+	fields.UseNumber()
+	if err := checkFields(fields, signerBodies[variant]); err != nil {
+		return nil, fmt.Errorf("%s: %w", variant, err)
+	}
 
+	// variant is a key of signerBodies. It is marshaled all the same, so that
+	// the line is one object whatever that table comes to hold.
+	name, err := json.Marshal(variant)
+	if err != nil {
+		return nil, err
+	}
 	var out bytes.Buffer
 	out.WriteByte('{')
-	for i, k := range signerVariants {
-		if kept[i] == nil {
-			continue
-		}
-		if out.Len() > 1 {
-			out.WriteByte(',')
-		}
-		out.WriteString(`"` + k + `":`)
-		// Compact drops whitespace without escaping HTML, so string values reach
-		// the device byte for byte.
-		if err := json.Compact(&out, kept[i]); err != nil {
-			return nil, parseError(err)
-		}
+	out.Write(name)
+	out.WriteByte(':')
+	// Compact drops whitespace without escaping HTML, so string values reach
+	// the device byte for byte.
+	if err := json.Compact(&out, body); err != nil {
+		return nil, parseError(err)
 	}
 	out.WriteByte('}')
 	return out.Bytes(), nil
+}
+
+// checkFields reads from dec one value for a field of type t. It refuses a key
+// that t does not declare under that exact spelling, a key given twice, and an
+// object or array where t has none. A scalar of the wrong type is left for the
+// device to reject.
+func checkFields(dec *json.Decoder, t reflect.Type) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return parseError(err)
+	}
+	switch tok {
+	case json.Delim('{'):
+		if t.Kind() != reflect.Struct && t.Kind() != reflect.Map {
+			return errors.New("unexpected object")
+		}
+		seen := make(map[string]bool)
+		for dec.More() {
+			tok, err := dec.Token()
+			if err != nil {
+				return parseError(err)
+			}
+			key, ok := tok.(string)
+			if !ok {
+				return errors.New("object key is not a string")
+			}
+			if seen[key] {
+				return fmt.Errorf("duplicate key %.64q", key)
+			}
+			seen[key] = true
+			var value reflect.Type
+			if t.Kind() == reflect.Map {
+				value = t.Elem()
+			} else if value = jsonField(t, key); value == nil {
+				return fmt.Errorf("unknown field %.64q", key)
+			}
+			if err := checkFields(dec, value); err != nil {
+				return err
+			}
+		}
+	case json.Delim('['):
+		if t.Kind() != reflect.Slice {
+			return errors.New("unexpected array")
+		}
+		for dec.More() {
+			if err := checkFields(dec, t.Elem()); err != nil {
+				return err
+			}
+		}
+	default:
+		return nil
+	}
+	if _, err := dec.Token(); err != nil { // the closing delimiter
+		return parseError(err)
+	}
+	return nil
+}
+
+// jsonField returns the type of the field of struct t whose JSON name is
+// exactly name, or nil.
+func jsonField(t reflect.Type, name string) reflect.Type {
+	for i := range t.NumField() {
+		f := t.Field(i)
+		if tag, _, _ := strings.Cut(f.Tag.Get("json"), ","); tag == name && f.IsExported() {
+			return f.Type
+		}
+	}
+	return nil
 }
 
 // parseError reports a truncated line the way json.Unmarshal does.

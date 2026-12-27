@@ -12,6 +12,7 @@ mod entropy_hal;
 mod flash_hal;
 mod led;
 mod otp_secret;
+mod scrub;
 mod security;
 mod time_hal;
 mod usb;
@@ -21,36 +22,52 @@ use core::mem::MaybeUninit;
 use embassy_executor::Spawner;
 use embedded_alloc::LlffHeap as Heap;
 
-/// Panic policy: relock, then reset — never halt with secrets in RAM and a
-/// stale LED. `lock_slots` is panic-safe here: it only writes the OTP SW_LOCK
-/// registers (no allocation, no async, no locks, constant page indices), so it
-/// cannot itself panic or deadlock. The reset clears RAM and the runtime locks,
-/// and `hsm-core` always boots `ProdLocked`, so a production device comes back
-/// locked. Trade-off: a deterministic panic during boot now reset-loops instead
-/// of halting; that is acceptable (the device is unusable either way, and a
-/// loop is visible to the host as repeated enumeration). The async LED is not
-/// touched.
+/// Panic policy: relock, wipe SRAM, reset the chip — never halt with secrets in
+/// RAM and a stale LED. `lock_slots` is panic-safe here: it only writes the OTP
+/// SW_LOCK registers (no allocation, no async, no locks, constant page
+/// indices), so it cannot itself panic or deadlock. The full reset reloads
+/// those locks, and `hsm-core` always boots `ProdLocked`, so a production
+/// device comes back locked and able to read its secret. Trade-off: a
+/// deterministic panic during boot now reset-loops instead of halting; that is
+/// acceptable (the device is unusable either way, and a loop is visible to the
+/// host as repeated enumeration). The async LED is not touched.
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {
     otp_secret::lock_slots();
-    cortex_m::peripheral::SCB::sys_reset()
+    scrub::scrub_and_reset()
 }
 
-/// The panic policy has to hold for faults too: without a handler a HardFault
-/// (a bus fault, an escalated usage fault, a stack that ran into `.bss`) lands
-/// in cortex-m-rt's default, which spins forever with the CA key still in
-/// SRAM. Nothing here reads the faulting frame or allocates.
-#[cortex_m_rt::exception]
-unsafe fn HardFault(_frame: &cortex_m_rt::ExceptionFrame) -> ! {
+// The panic policy has to hold for faults too: without a handler a HardFault
+// (a bus fault, an escalated usage fault, a stack that hit MSPLIM) lands in
+// cortex-m-rt's default, which spins forever with the CA key still in SRAM.
+// Assembly, because after a stack overflow there is no stack left: a compiled
+// handler's first push would fault again and lock the core up. Lift the limit
+// and start over from the top of the stack; the frame is never read.
+core::arch::global_asm!(
+    ".section .text.HardFault, \"ax\"",
+    ".global HardFault",
+    ".type HardFault, %function",
+    ".thumb_func",
+    "HardFault:",
+    "cpsid i",
+    "movs r0, #0",
+    "msr msplim, r0",
+    "ldr r0, =_stack_start",
+    "msr msp, r0",
+    "isb",
+    "b {fault}",
+    fault = sym fault_reset,
+);
+
+extern "C" fn fault_reset() -> ! {
     otp_secret::lock_slots();
-    cortex_m::peripheral::SCB::sys_reset()
+    scrub::scrub_and_reset()
 }
 
 /// Same policy for any exception or interrupt nothing else handles.
 #[cortex_m_rt::exception]
 unsafe fn DefaultHandler(_irqn: i16) -> ! {
-    otp_secret::lock_slots();
-    cortex_m::peripheral::SCB::sys_reset()
+    fault_reset()
 }
 
 /// Global heap backing `alloc` in `hsm-core`. 384 KiB of the RP2350's 512 KiB

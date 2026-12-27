@@ -121,7 +121,7 @@ const BOOT_NOISE_LEN: usize = 256;
 
 /// Uninitialized SRAM, left untouched by the cortex-m-rt startup (it neither
 /// zeroes `.uninit` nor copies it from flash), so it holds power-on bus/SRAM
-/// state. Used as supplementary entropy only.
+/// state (zeros after the wipe in `scrub`). Used as supplementary entropy only.
 #[link_section = ".uninit.boot_noise"]
 static mut BOOT_NOISE: MaybeUninit<[u8; BOOT_NOISE_LEN]> = MaybeUninit::uninit();
 

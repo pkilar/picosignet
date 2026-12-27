@@ -150,4 +150,89 @@ mod tests {
         let after = drive(&mut a, b"ok\n");
         assert!(matches!(after.as_slice(), [Event::Line(_)]));
     }
+
+    /// Lengths of the lines, or None for a TooLong, plus their contents.
+    fn outcomes(events: Vec<Event>) -> Vec<Option<Vec<u8>>> {
+        events
+            .into_iter()
+            .map(|e| match e {
+                Event::Line(l) => Some(l),
+                Event::TooLong => None,
+            })
+            .collect()
+    }
+
+    /// What the framing rules say a stream contains.
+    fn model(stream: &[u8]) -> Vec<Option<Vec<u8>>> {
+        let mut segments: Vec<&[u8]> = stream.split(|&b| b == b'\n').collect();
+        segments.pop(); // the unterminated tail is not a line yet
+        segments
+            .into_iter()
+            .map(|s| (s.len() <= MAX_LINE).then(|| s.strip_suffix(b"\r").unwrap_or(s).to_vec()))
+            .collect()
+    }
+
+    // Breaks if the cap moves by one, CR stops counting toward it or being
+    // trimmed (only one, only at the end), or an over-long line costs the next.
+    #[test]
+    fn the_cap_counts_every_byte_before_the_newline_and_resyncs() {
+        for (body, ending, fits) in [
+            (MAX_LINE - 1, "\n", true),
+            (MAX_LINE - 1, "\r\n", true),
+            (MAX_LINE, "\n", true),
+            (MAX_LINE, "\r\n", false),
+            (MAX_LINE + 1, "\n", false),
+            (3 * MAX_LINE, "\r\n", false),
+        ] {
+            let mut data = alloc::vec![b'x'; body];
+            data.extend_from_slice(ending.as_bytes());
+            data.extend_from_slice(b"a\rb\r\r\n\n");
+            let got = outcomes(drive(&mut LineAssembler::new(), &data));
+            let first = fits.then(|| alloc::vec![b'x'; body]);
+            let want = [first, Some(b"a\rb\r".to_vec()), Some(Vec::new())];
+            assert_eq!(got, want, "body {body} ending {ending:?}");
+        }
+    }
+
+    // Breaks if assembly depends on where packet boundaries fall, or any state
+    // (overflow flag, buffer) carries over from one line into the next.
+    #[test]
+    fn random_streams_in_random_chunks_match_the_framing_rules() {
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let mut below = move |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        for round in 0..30 {
+            let mut stream = Vec::new();
+            for _ in 0..1 + below(12) {
+                let len = match below(6) {
+                    0 => MAX_LINE - 2 + below(5),
+                    1 => MAX_LINE + below(MAX_LINE),
+                    _ => below(100),
+                };
+                for i in 0..len {
+                    stream.push(if i % 17 == 3 || i + 1 == len && below(2) == 0 {
+                        b'\r'
+                    } else {
+                        below(255) as u8 | 0x20
+                    });
+                }
+                stream.push(b'\n');
+            }
+            stream.extend_from_slice(b"unterminated");
+
+            let mut a = LineAssembler::new();
+            let mut events = Vec::new();
+            let mut rest = stream.as_slice();
+            while !rest.is_empty() {
+                let (chunk, tail) = rest.split_at((1 + below(64)).min(rest.len()));
+                events.extend(drive(&mut a, chunk));
+                rest = tail;
+            }
+            assert!(outcomes(events) == model(&stream), "round {round}");
+        }
+    }
 }

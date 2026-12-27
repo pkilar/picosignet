@@ -114,4 +114,39 @@ mod tests {
         assert_eq!(backoff_ms(7), 30000);
         assert_eq!(backoff_ms(20), 30000);
     }
+
+    // Breaks if the page or in-page offset arithmetic is wrong past one page, or
+    // a tick on a full sector erases or wraps the count.
+    #[test]
+    fn the_counter_keeps_counting_across_pages_and_saturates_when_full() {
+        let mut f = MockFlash::new();
+        for n in 1..=PAGE_LEN + 3 {
+            assert_eq!(tick(&mut f), Ok(n));
+        }
+        for n in PAGE_LEN + 3..SECTOR_LEN {
+            f.corrupt(Region::PinCounter, n, 0x00);
+        }
+        assert_eq!(tick(&mut f), Ok(SECTOR_LEN));
+        assert_eq!(count(&mut f), Ok(SECTOR_LEN));
+    }
+
+    // Breaks if a flash error is turned into a zero count, a successful tick or
+    // a successful reset.
+    #[test]
+    fn flash_errors_are_reported_and_leave_the_count_standing() {
+        let mut f = MockFlash::new();
+        tick(&mut f).unwrap();
+        f.set_erase_fault(true);
+        assert_eq!(reset(&mut f), Err(HalError::Flash));
+        assert_eq!(count(&mut f), Ok(1));
+        f.set_read_fault(Some(Region::PinCounter));
+        assert_eq!(count(&mut f), Err(HalError::Flash));
+        assert_eq!(tick(&mut f), Err(HalError::Flash));
+        f.set_read_fault(None);
+        assert_eq!(
+            count(&mut f),
+            Ok(1),
+            "a tick that cannot read must not write"
+        );
+    }
 }

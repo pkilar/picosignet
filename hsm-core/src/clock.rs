@@ -192,4 +192,42 @@ mod tests {
         assert_eq!(c.set(&m, 1_700_001_800), Err(Rejected));
         assert_eq!(c.trusted_now(&m), Some(1_700_000_000));
     }
+
+    // Breaks if either plausibility bound moves or becomes exclusive.
+    #[test]
+    fn the_first_set_accepts_exactly_the_plausible_range() {
+        let m = MockClock::new();
+        for (unix, ok) in [
+            (i64::MIN, false),
+            (MIN_PLAUSIBLE_UNIX - 1, false),
+            (MIN_PLAUSIBLE_UNIX, true),
+            (MAX_PLAUSIBLE_UNIX, true),
+            (MAX_PLAUSIBLE_UNIX + 1, false),
+            (i64::MAX, false),
+        ] {
+            let mut c = Clock::new();
+            assert_eq!(c.set(&m, unix).is_ok(), ok, "{unix}");
+            assert_eq!(c.is_set(), ok, "{unix}");
+        }
+    }
+
+    // Breaks if a later set is measured from the last set instead of the first,
+    // ignores elapsed time, is off by one, or a refused set moves the clock.
+    #[test]
+    fn later_sets_are_bounded_by_the_first_set_plus_elapsed_time() {
+        let t0 = 1_800_000_000i64;
+        let mut c = Clock::new();
+        let mut m = MockClock::new();
+        assert_eq!(c.set(&m, t0), Ok(false));
+        m.advance_secs(1000);
+        let expected = t0 + 1000;
+        for unix in [expected + 901, expected - 901, i64::MIN, i64::MAX] {
+            assert_eq!(c.set(&m, unix), Err(Rejected), "{unix}");
+            assert_eq!(c.now_unix(&m), Some(expected), "{unix}");
+        }
+        assert_eq!(c.set(&m, expected + 900), Ok(true));
+        assert_eq!(c.set(&m, expected - 900), Ok(true));
+        assert_eq!(c.now_unix(&m), Some(expected - 900));
+        assert_eq!(c.trusted_now(&m), Some(expected));
+    }
 }

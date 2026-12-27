@@ -17,6 +17,19 @@ use crate::sshwire::{parse_authorized_key, KeyError, KeyKind, ParsedKey};
 
 /// Maximum principals per request (cerberus `messages.MaxPrincipals`).
 pub const MAX_PRINCIPALS: usize = 100;
+/// Longest principal, in bytes.
+pub const MAX_PRINCIPAL_LEN: usize = 256;
+/// Longest key ID, in bytes.
+pub const MAX_KEY_ID_LEN: usize = 256;
+/// Longest `validity` string, in bytes.
+pub const MAX_VALIDITY_LEN: usize = 64;
+/// Most entries in each of `permissions`, `custom_attributes` and
+/// `critical_options`.
+pub const MAX_MAP_ENTRIES: usize = 64;
+/// Longest extension or critical-option name, in bytes.
+pub const MAX_NAME_LEN: usize = 128;
+/// Longest extension or critical-option value, in bytes.
+pub const MAX_VALUE_LEN: usize = 4096;
 /// Maximum certificate validity in nanoseconds (cerberus `messages.MaxValidity`
 /// = 24h).
 pub const MAX_VALIDITY_NS: i64 = 24 * 3600 * 1_000_000_000;
@@ -35,6 +48,10 @@ pub struct Validated {
 
 /// Validate `req`, returning the validated data or the exact top-level error
 /// message string to place in `{"error": ...}`.
+///
+/// The length and control-character limits go beyond cerberus: these strings
+/// end up in a CA-signed certificate, in log lines and in authorization
+/// decisions. Their messages name the field and the limit, never the value.
 pub fn validate(req: &EnclaveSigningRequest) -> Result<Validated, String> {
     // 1. Field presence, duration parse, principals, map-collision.
     let duration_ns = validate_request(req)?;
@@ -96,8 +113,22 @@ fn validate_request(req: &EnclaveSigningRequest) -> Result<i64, String> {
     if req.key_id.trim().is_empty() {
         return Err("invalid request: KeyID cannot be empty".to_string());
     }
+    if req.key_id.len() > MAX_KEY_ID_LEN {
+        return Err(format!(
+            "invalid request: KeyID exceeds {MAX_KEY_ID_LEN} bytes"
+        ));
+    }
+    if has_control(&req.key_id) {
+        return Err("invalid request: KeyID contains a control character".to_string());
+    }
     if req.validity.trim().is_empty() {
         return Err("invalid request: validity duration cannot be empty".to_string());
+    }
+    // Before the parser, whose errors repeat the string.
+    if req.validity.len() > MAX_VALIDITY_LEN {
+        return Err(format!(
+            "invalid request: validity duration exceeds {MAX_VALIDITY_LEN} bytes"
+        ));
     }
     let duration = parse_duration(&req.validity)
         .map_err(|e| format!("invalid request: invalid validity duration format: {e}"))?;
@@ -105,10 +136,10 @@ fn validate_request(req: &EnclaveSigningRequest) -> Result<i64, String> {
     if req.principals.is_empty() {
         return Err("invalid request: principals cannot be empty".to_string());
     }
-    if req.principals.len() > MAX_PRINCIPALS {
+    if req.principals.total() > MAX_PRINCIPALS {
         return Err(format!(
             "invalid request: too many principals: {} (maximum: {})",
-            req.principals.len(),
+            req.principals.total(),
             MAX_PRINCIPALS
         ));
     }
@@ -118,7 +149,21 @@ fn validate_request(req: &EnclaveSigningRequest) -> Result<i64, String> {
                 "invalid request: principal at index {i} cannot be empty"
             ));
         }
+        if p.len() > MAX_PRINCIPAL_LEN {
+            return Err(format!(
+                "invalid request: principal at index {i} exceeds {MAX_PRINCIPAL_LEN} bytes"
+            ));
+        }
+        if has_control(p) {
+            return Err(format!(
+                "invalid request: principal at index {i} contains a control character"
+            ));
+        }
     }
+    // Before the collision check, which quotes a name.
+    validate_map("permissions", &req.permissions)?;
+    validate_map("custom_attributes", &req.custom_attributes)?;
+    validate_map("critical_options", &req.critical_options)?;
     for k in req.custom_attributes.keys() {
         if req.permissions.contains_key(k) {
             return Err(format!(
@@ -128,6 +173,52 @@ fn validate_request(req: &EnclaveSigningRequest) -> Result<i64, String> {
         }
     }
     Ok(duration)
+}
+
+/// A character that has no place in an identity or a name: a C0 or C1 control
+/// character or DEL, a Unicode line or paragraph separator, or a bidirectional
+/// embedding, override or isolate control. The first can drive a terminal that
+/// prints a certificate or a log line; the last reorder what its reader sees.
+fn has_control(s: &str) -> bool {
+    s.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c,
+                '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+            )
+    })
+}
+
+/// Bound one of the three name/value maps. Values may hold line breaks and
+/// tabs (a `force-command` can), but not NUL, which would truncate the string
+/// for a C consumer.
+fn validate_map(field: &str, map: &BTreeMap<String, String>) -> Result<(), String> {
+    if map.len() > MAX_MAP_ENTRIES {
+        return Err(format!(
+            "invalid request: too many {field} entries (maximum: {MAX_MAP_ENTRIES})"
+        ));
+    }
+    for (name, value) in map {
+        if name.is_empty() || name.len() > MAX_NAME_LEN {
+            return Err(format!(
+                "invalid request: {field} name must be 1 to {MAX_NAME_LEN} bytes"
+            ));
+        }
+        if has_control(name) {
+            return Err(format!(
+                "invalid request: {field} name contains a control character"
+            ));
+        }
+        if value.len() > MAX_VALUE_LEN {
+            return Err(format!(
+                "invalid request: {field} value exceeds {MAX_VALUE_LEN} bytes"
+            ));
+        }
+        if value.contains('\0') {
+            return Err(format!("invalid request: {field} value contains NUL"));
+        }
+    }
+    Ok(())
 }
 
 fn validate_public_key(kind: &KeyKind) -> Result<(), String> {
@@ -186,7 +277,7 @@ mod tests {
         EnclaveSigningRequest {
             ssh_key: ed25519_line(),
             key_id: "kid".to_string(),
-            principals: vec!["alice".to_string()],
+            principals: vec!["alice".to_string()].into(),
             validity: "1h".to_string(),
             ..Default::default()
         }
@@ -231,14 +322,14 @@ mod tests {
             ),
             (
                 EnclaveSigningRequest {
-                    principals: vec![],
+                    principals: vec![].into(),
                     ..base_req()
                 },
                 "invalid request: principals cannot be empty",
             ),
             (
                 EnclaveSigningRequest {
-                    principals: vec!["a".to_string(), "  ".to_string()],
+                    principals: vec!["a".to_string(), "  ".to_string()].into(),
                     ..base_req()
                 },
                 "invalid request: principal at index 1 cannot be empty",
@@ -332,5 +423,246 @@ mod tests {
             validate(&trail).err().as_deref(),
             Some("public key must not carry trailing data")
         );
+    }
+
+    // Breaks if the 24 h comparison becomes >= or is taken in whole seconds, or
+    // zero and negative durations get through.
+    #[test]
+    fn validity_is_accepted_from_one_nanosecond_to_exactly_24h() {
+        for (validity, ok) in [
+            ("1ns", true),
+            ("24h", true),
+            ("23h59m59.999999999s", true),
+            ("86400s", true),
+            ("24h0m0.000000001s", false),
+            ("86400000000001ns", false),
+            ("0", false),
+            ("0s", false),
+            ("-1ns", false),
+            ("-24h", false),
+        ] {
+            let req = EnclaveSigningRequest {
+                validity: validity.to_string(),
+                ..base_req()
+            };
+            assert_eq!(validate(&req).is_ok(), ok, "{validity}");
+        }
+    }
+
+    // Breaks if the principal limit becomes exclusive.
+    #[test]
+    fn exactly_the_maximum_number_of_principals_is_accepted() {
+        let req = EnclaveSigningRequest {
+            principals: (0..MAX_PRINCIPALS).map(|i| format!("p{i}")).collect(),
+            ..base_req()
+        };
+        assert!(validate(&req).is_ok());
+    }
+
+    fn refusal(edit: impl FnOnce(&mut EnclaveSigningRequest)) -> Option<String> {
+        let mut req = base_req();
+        edit(&mut req);
+        validate(&req).err()
+    }
+
+    #[test]
+    fn control_characters_and_oversized_fields_are_refused() {
+        let long = "a".repeat(8192);
+        for bad in ["root\0", "a\nroot", "\u{1b}[2J", "a\u{7f}", long.as_str()] {
+            let mut principal = base_req();
+            principal.principals = vec![bad.to_string()].into();
+            let mut key_id = base_req();
+            key_id.key_id = bad.to_string();
+            let mut option = base_req();
+            option
+                .critical_options
+                .insert(bad.to_string(), String::new());
+            let mut extension = base_req();
+            extension.permissions.insert(bad.to_string(), String::new());
+            let mut attribute = base_req();
+            attribute
+                .custom_attributes
+                .insert(bad.to_string(), String::new());
+            for (field, req) in [
+                ("principal", principal),
+                ("key_id", key_id),
+                ("critical option name", option),
+                ("extension name", extension),
+                ("custom attribute name", attribute),
+            ] {
+                let err = validate(&req).err().expect(field);
+                assert!(
+                    err.len() < 100 && !err.contains("root") && !err.contains("aaaa"),
+                    "{field}: {err}"
+                );
+            }
+        }
+    }
+
+    // C1 controls drive 8-bit terminals; the separators and the bidirectional
+    // controls change what the reader of a log line or certificate dump sees.
+    #[test]
+    fn unicode_controls_and_bidi_overrides_are_refused_in_identities_and_names() {
+        for c in [
+            '\u{80}', '\u{9b}', '\u{9f}', '\u{2028}', '\u{2029}', '\u{202a}', '\u{202e}',
+            '\u{2066}', '\u{2069}',
+        ] {
+            let s = format!("a{c}b");
+            assert!(
+                refusal(|r| r.principals = vec![s.clone()].into()).is_some(),
+                "{c:?}"
+            );
+            assert!(refusal(|r| r.key_id = s.clone()).is_some(), "{c:?}");
+            assert!(
+                refusal(|r| {
+                    r.permissions.insert(s.clone(), String::new());
+                })
+                .is_some(),
+                "{c:?}"
+            );
+            assert!(
+                refusal(|r| {
+                    r.custom_attributes.insert(s.clone(), String::new());
+                })
+                .is_some(),
+                "{c:?}"
+            );
+            assert!(
+                refusal(|r| {
+                    r.critical_options.insert(s.clone(), String::new());
+                })
+                .is_some(),
+                "{c:?}"
+            );
+        }
+        // Ordinary text in any script is untouched, joiners included, and a
+        // value may hold anything but NUL.
+        for ok in ["jos\u{e9}", "\u{65e5}\u{672c}", "a\u{200d}b", "a\u{a0}b"] {
+            assert_eq!(
+                refusal(|r| r.principals = vec![ok.to_string()].into()),
+                None
+            );
+            assert_eq!(refusal(|r| r.key_id = ok.to_string()), None);
+        }
+        assert_eq!(
+            refusal(|r| {
+                r.critical_options
+                    .insert("force-command".into(), "echo \u{202e}\u{9b}".into());
+            }),
+            None
+        );
+    }
+
+    // Every byte below 0x20 and DEL, wherever a name or identity goes.
+    #[test]
+    fn every_ascii_control_character_is_refused() {
+        for c in (0u8..0x20).chain([0x7f]).map(char::from) {
+            let s = format!("a{c}b");
+            assert!(refusal(|r| r.principals = vec![s.clone()].into()).is_some());
+            assert!(refusal(|r| r.key_id = s.clone()).is_some());
+            assert!(refusal(|r| {
+                r.permissions.insert(s.clone(), String::new());
+            })
+            .is_some());
+            assert!(refusal(|r| {
+                r.critical_options.insert(s.clone(), String::new());
+            })
+            .is_some());
+        }
+    }
+
+    #[test]
+    fn each_limit_is_inclusive() {
+        let text = |n: usize| "a".repeat(n);
+        let principal = |n| refusal(|r| r.principals = vec![text(n)].into());
+        assert_eq!(principal(MAX_PRINCIPAL_LEN), None);
+        assert_eq!(
+            principal(MAX_PRINCIPAL_LEN + 1).as_deref(),
+            Some("invalid request: principal at index 0 exceeds 256 bytes")
+        );
+        // Bytes, not characters.
+        assert!(refusal(|r| r.principals = vec!["\u{e9}".repeat(129)].into()).is_some());
+
+        assert_eq!(refusal(|r| r.key_id = text(MAX_KEY_ID_LEN)), None);
+        assert_eq!(
+            refusal(|r| r.key_id = text(MAX_KEY_ID_LEN + 1)).as_deref(),
+            Some("invalid request: KeyID exceeds 256 bytes")
+        );
+
+        // 64 bytes of a valid duration.
+        let validity = format!("{}1h", "0".repeat(MAX_VALIDITY_LEN - 2));
+        assert_eq!(refusal(|r| r.validity = validity.clone()), None);
+        assert_eq!(
+            refusal(|r| r.validity = format!("0{validity}")).as_deref(),
+            Some("invalid request: validity duration exceeds 64 bytes")
+        );
+
+        type Pick = fn(&mut EnclaveSigningRequest) -> &mut BTreeMap<String, String>;
+        let maps: [(&str, Pick); 3] = [
+            ("permissions", |r| &mut r.permissions),
+            ("custom_attributes", |r| &mut r.custom_attributes),
+            ("critical_options", |r| &mut r.critical_options),
+        ];
+        for (field, map) in maps {
+            let put = |name: String, value: String| {
+                refusal(|r| {
+                    map(r).insert(name, value);
+                })
+            };
+            let entries = |n: usize| {
+                refusal(|r| {
+                    map(r).extend((0..n).map(|i| (format!("n{i}"), String::new())));
+                })
+            };
+            assert_eq!(entries(MAX_MAP_ENTRIES), None, "{field}");
+            assert_eq!(
+                entries(MAX_MAP_ENTRIES + 1),
+                Some(format!(
+                    "invalid request: too many {field} entries (maximum: 64)"
+                ))
+            );
+            assert_eq!(put(text(MAX_NAME_LEN), String::new()), None, "{field}");
+            for name in [text(MAX_NAME_LEN + 1), String::new()] {
+                assert_eq!(
+                    put(name, String::new()),
+                    Some(format!(
+                        "invalid request: {field} name must be 1 to 128 bytes"
+                    ))
+                );
+            }
+            assert_eq!(put("n".into(), text(MAX_VALUE_LEN)), None, "{field}");
+            assert_eq!(
+                put("n".into(), text(MAX_VALUE_LEN + 1)),
+                Some(format!("invalid request: {field} value exceeds 4096 bytes"))
+            );
+            assert_eq!(
+                put("n".into(), "a\0".into()),
+                Some(format!("invalid request: {field} value contains NUL"))
+            );
+            // Values may hold line breaks: a forced command can.
+            assert_eq!(put("n".into(), "a\n\tb".into()), None, "{field}");
+        }
+    }
+
+    // Ordinary non-ASCII and punctuation stay usable.
+    #[test]
+    fn printable_identities_are_accepted() {
+        for ok in [
+            "ren\u{e9}e",
+            "a b",
+            "user@example.com",
+            "a\"],\"b",
+            "-",
+            "%q\\",
+        ] {
+            assert_eq!(
+                refusal(|r| {
+                    r.principals = vec![ok.to_string()].into();
+                    r.key_id = ok.to_string();
+                }),
+                None,
+                "{ok}"
+            );
+        }
     }
 }

@@ -10,6 +10,7 @@
 //!   --deterministic-rng <hex>   seed the entropy source for reproducible runs
 //!   --fixed-time <unix-seconds> pre-set the clock (skip an explicit hsm.setTime)
 //!   --state-file <path>         load the flash image at start, save it at exit
+//!   --physical-recovery         boot as if the recovery strap were held
 
 use std::io::{self, Read, Write};
 use std::process::ExitCode;
@@ -25,12 +26,14 @@ struct Args {
     seed: u64,
     fixed_time: Option<i64>,
     state_file: Option<String>,
+    physical_recovery: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
     let mut seed = DEFAULT_SEED;
     let mut fixed_time = None;
     let mut state_file = None;
+    let mut physical_recovery = false;
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -45,6 +48,7 @@ fn parse_args() -> Result<Args, String> {
             "--state-file" => {
                 state_file = Some(it.next().ok_or("--state-file needs a value")?);
             }
+            "--physical-recovery" => physical_recovery = true,
             other => return Err(format!("unknown flag: {other}")),
         }
     }
@@ -52,6 +56,7 @@ fn parse_args() -> Result<Args, String> {
         seed,
         fixed_time,
         state_file,
+        physical_recovery,
     })
 }
 
@@ -100,6 +105,9 @@ fn main() -> ExitCode {
     // Hsm is dropped (the `&mut T: FlashStore` impl makes this work).
     let served = {
         let mut hsm = Hsm::boot(MockEntropy::new(args.seed), MockClock::new(), &mut flash);
+
+        // Latched at boot, as the firmware does, before any request.
+        hsm.set_physical_recovery_authorized(args.physical_recovery);
 
         if let Some(t) = args.fixed_time {
             let line = format!(r#"{{"hsm":{{"setTime":{{"unixSeconds":{t}}}}}}}"#);

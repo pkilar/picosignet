@@ -67,3 +67,30 @@ func TestSendHsmOverBridge(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestBridgeRefusesPositionalArguments(t *testing.T) {
+	// The port does not exist, so no device is opened whatever happens.
+	for _, stray := range [][]string{
+		{"unix:/run/x.sock"},
+		{"--listen", "unix:/run/a.sock,", "vsock:5000"},
+		{"--", "--listen", "unix:/run/a.sock"},
+		{""},
+	} {
+		err := cmdBridge(append([]string{"--port", "/nonexistent/picosignet"}, stray...))
+		if err == nil || !strings.Contains(err.Error(), "unexpected argument") {
+			t.Errorf("%q: got %v, want the stray argument refused before the device is opened", stray, err)
+		}
+	}
+}
+
+func TestBridgeConnLifetimeFlag(t *testing.T) {
+	err := cmdBridge([]string{"--port", "/nonexistent/picosignet", "--max-conn-lifetime", "-1s"})
+	if err == nil || !strings.Contains(err.Error(), "--max-conn-lifetime") {
+		t.Errorf("negative lifetime: %v", err)
+	}
+	// A good value gets as far as opening the device.
+	err = cmdBridge([]string{"--port", "/nonexistent/picosignet", "--max-conn-lifetime", "1h"})
+	if err == nil || !strings.Contains(err.Error(), "opening /nonexistent/picosignet") {
+		t.Errorf("1h: %v", err)
+	}
+}

@@ -68,6 +68,8 @@ SSH user certificates, signed by a CA whose private half is sealed in hardware.
 | `tests/differential/` | Go suite: HSM certs round-tripped through `x/crypto/ssh`                                                                                                           |
 | `tests/golden/`       | deterministic golden-vector certs verified with `ssh-keygen -L`                                                                                                    |
 | `tests/hil/`          | hardware-in-the-loop end-to-end script                                                                                                                             |
+| `tests/usb-session/`  | the firmware's USB session logic (`hsm-fw/src/usb.rs`) run on the host over a scripted USB controller                                                              |
+| `tests/provision/`    | the provisioning script run against a stand-in `picotool` that models the OTP rows                                                                                 |
 | `docs/`               | [`PROTOCOL.md`](docs/PROTOCOL.md), [`FLASH_LAYOUT.md`](docs/FLASH_LAYOUT.md), [`THREAT_MODEL.md`](docs/THREAT_MODEL.md), [`PROVISIONING.md`](docs/PROVISIONING.md) |
 
 ## Build & test
@@ -79,6 +81,8 @@ make go-test      # Go bridge/CLI vet + tests
 make go-build     # build the host picosignet CLI -> target/picosignet
 make install      # install the picosignet CLI to $GOPATH/bin (on PATH)
 make test-diff    # differential: every HSM cert == x/crypto/ssh re-marshal
+make test-usb     # firmware USB session: relock on close, reopen, suspend, reset
+make test-provision  # provisioning script against a stand-in picotool (burns nothing)
 make uf2          # produce an (unsigned) UF2 for BOOTSEL flashing
 make uf2-signed   # signed UF2 + boot-key OTP JSON (production secure boot)
 make flash-uf2    # flash over picoboot (device in BOOTSEL)
@@ -102,7 +106,8 @@ make install
 make uf2 && cp target/thumbv8m.main-none-eabihf/release/hsm-fw.uf2 /run/media/$USER/RP2350/
 
 # 2. Provision a dev key and export the CA public key.
-picosignet init
+#    init needs --dev (no PIN) or --prod; there is no default.
+picosignet init --dev
 picosignet generate-key
 picosignet pubkey > cerberus-ca.pub
 
@@ -120,6 +125,16 @@ A production-mode device relocks whenever the serial port is closed, so unlock
 it through a running bridge (`picosignet bridge --listen
 unix:/run/picosignet/mgmt.sock+mgmt,...`, then `picosignet unlock --bridge
 unix:/run/picosignet/mgmt.sock`; all device commands accept `--bridge`).
+
+Flags come before any other argument, and an argument a command does not take is
+an error. `picosignet status` shows whether the device booted with the
+physical-recovery strap set, and every device command and the bridge warn when
+it did.
+
+A bridge listener without management forwards a request only when it names
+exactly one signer operation and every field in it is known, spelled exactly; a
+misspelt option is refused rather than dropped. A client connection stays open
+as long as it keeps sending, unless `--max-conn-lifetime` sets a limit.
 
 For production mode (`picosignet init --prod`), the secure-boot lockdown runbook,
 and deployment details, see [`docs/PROVISIONING.md`](docs/PROVISIONING.md). For

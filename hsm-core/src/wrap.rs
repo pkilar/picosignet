@@ -14,11 +14,13 @@
 //!   At rest this is as strong as the OTP secret; possession of a *running*
 //!   device still equals signing, which is dev mode's point (no PIN).
 //!
-//! The AEAD is ChaCha20-Poly1305 with AAD binding the wrap type and public key,
-//! so a blob cannot be presented under a different wrap type or paired with a
-//! different public key.
+//! The AEAD is ChaCha20-Poly1305 with AAD binding the wrap type, public key and
+//! record generation, so a blob cannot be presented under a different wrap type,
+//! paired with a different public key, or moved into a version 2 record.
+//!
+//! The key that authenticates the records themselves ([`record_mac_key`]) is
+//! derived here too, under its own label.
 
-use alloc::vec;
 use alloc::vec::Vec;
 use chacha20poly1305::aead::AeadInOut;
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit};
@@ -26,7 +28,7 @@ use hkdf::Hkdf;
 use sha2::Sha256;
 use zeroize::Zeroizing;
 
-use crate::storage::{Argon2Params, KeyAlg, KeyBlob, WrapType};
+use crate::storage::{Argon2Params, KeyAlg, KeyBlob, Stored, WrapType};
 
 /// Errors from wrapping/unwrapping.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,6 +49,44 @@ pub fn dev_kek(device_secret: &[u8; 32]) -> Zeroizing<[u8; 32]> {
     out
 }
 
+/// Derive the key that authenticates flash records
+/// ([`crate::storage::RecordKey`]) from the per-device OTP secret.
+pub fn record_mac_key(device_secret: &[u8; 32]) -> Zeroizing<[u8; 32]> {
+    let hk = Hkdf::<Sha256>::new(None, device_secret);
+    let mut out = Zeroizing::new([0u8; 32]);
+    hk.expand(b"picosignet-record-mac-v3", out.as_mut_slice())
+        .expect("32 is a valid HKDF-SHA256 output length");
+    out
+}
+
+/// The Argon2 parameters for `params`. Work factors outside
+/// [`Argon2Params::usable`] are refused here, before any memory is taken or
+/// any pass is run.
+fn kdf_params(params: &Argon2Params) -> Result<argon2::Params, WrapError> {
+    if !params.usable() {
+        return Err(WrapError::Kdf);
+    }
+    argon2::Params::new(
+        params.m_cost,
+        params.t_cost,
+        params.parallelism as u32,
+        Some(32),
+    )
+    .map_err(|_| WrapError::Kdf)
+}
+
+/// Whether [`pin_kek`] can run with `params` right now: the work factors are
+/// usable and the heap has the working memory. The PIN commands ask before they
+/// count an attempt, so that none is spent on a PIN the device then cannot
+/// check. Nothing is kept: the caller allocates nothing in between.
+pub fn kdf_can_run(params: &Argon2Params) -> bool {
+    kdf_params(params).is_ok_and(|p| {
+        Vec::<argon2::Block>::new()
+            .try_reserve_exact(p.block_count())
+            .is_ok()
+    })
+}
+
 /// Derive the production KEK: Argon2id over the PIN, then an HKDF extract
 /// keyed by the per-device OTP secret. Cost parameters come from the device
 /// config so they are fixed at init time.
@@ -56,18 +96,18 @@ pub fn pin_kek(
     params: &Argon2Params,
     device_secret: &[u8; 32],
 ) -> Result<Zeroizing<[u8; 32]>, WrapError> {
-    use argon2::{Algorithm, Argon2, Block, Params, Version};
-    let p = Params::new(
-        params.m_cost,
-        params.t_cost,
-        params.parallelism as u32,
-        Some(32),
-    )
-    .map_err(|_| WrapError::Kdf)?;
+    use argon2::{Algorithm, Argon2, Block, Version};
+    let p = kdf_params(params)?;
     // Allocate the Argon2 working memory here rather than letting
     // `hash_password_into` do it: that one frees the blocks (m_cost KiB of
-    // PIN-derived state) without wiping them. These are wiped on drop.
-    let mut blocks: Zeroizing<Vec<Block>> = Zeroizing::new(vec![Block::default(); p.block_count()]);
+    // PIN-derived state) without wiping them. These are wiped on drop. The
+    // reservation is one that can fail: a short heap is an error to report,
+    // not a reason to reset.
+    let mut blocks: Zeroizing<Vec<Block>> = Zeroizing::new(Vec::new());
+    blocks
+        .try_reserve_exact(p.block_count())
+        .map_err(|_| WrapError::Kdf)?;
+    blocks.resize(p.block_count(), Block::default());
     let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, p);
     let mut stretched = Zeroizing::new([0u8; 32]);
     argon
@@ -80,10 +120,23 @@ pub fn pin_kek(
     Ok(out)
 }
 
-/// AAD that binds a wrapped blob to its algorithm, wrap type and public key:
-/// the record's first byte followed by the public key. For an Ed25519 record
-/// this is the same 33 bytes earlier firmware used, so existing blobs unwrap.
+/// Starts the AAD of a blob held in a version 3 record. A version 2 AAD starts
+/// with the type byte (3 to 6), so neither opens as the other.
+const AAD_V3: &[u8] = b"picosignet-key-v3";
+
+/// AAD that binds a wrapped blob to its record generation, algorithm, wrap type
+/// and public key.
 fn aad(blob: &KeyBlob) -> Vec<u8> {
+    let mut a = Vec::with_capacity(AAD_V3.len() + 1 + blob.pubkey.len());
+    a.extend_from_slice(AAD_V3);
+    a.push(blob.record_tag());
+    a.extend_from_slice(&blob.pubkey);
+    a
+}
+
+/// The AAD of a blob in a version 2 record: the record's first byte followed by
+/// the public key, as earlier firmware wrapped it.
+fn aad_v2(blob: &KeyBlob) -> Vec<u8> {
     let mut a = Vec::with_capacity(1 + blob.pubkey.len());
     a.push(blob.record_tag());
     a.extend_from_slice(&blob.pubkey);
@@ -109,6 +162,34 @@ pub fn wrap_secret(
     salt: &[u8; 16],
     nonce: &[u8; 12],
 ) -> KeyBlob {
+    wrap_with(aad, kek, alg, wrap_type, secret, pubkey, salt, nonce)
+}
+
+/// [`wrap_secret`] as earlier firmware did it, for a version 2 record.
+#[cfg(test)]
+pub(crate) fn wrap_secret_v2(
+    kek: &[u8; 32],
+    alg: KeyAlg,
+    wrap_type: WrapType,
+    secret: &[u8],
+    pubkey: &[u8],
+    salt: &[u8; 16],
+    nonce: &[u8; 12],
+) -> KeyBlob {
+    wrap_with(aad_v2, kek, alg, wrap_type, secret, pubkey, salt, nonce)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn wrap_with(
+    associated: fn(&KeyBlob) -> Vec<u8>,
+    kek: &[u8; 32],
+    alg: KeyAlg,
+    wrap_type: WrapType,
+    secret: &[u8],
+    pubkey: &[u8],
+    salt: &[u8; 16],
+    nonce: &[u8; 12],
+) -> KeyBlob {
     assert_eq!(secret.len(), alg.secret_len(), "CA secret length");
     assert_eq!(pubkey.len(), alg.public_len(), "CA public key length");
     let mut blob = KeyBlob {
@@ -124,7 +205,7 @@ pub fn wrap_secret(
     let tag = cipher
         .encrypt_inout_detached(
             nonce.into(),
-            &aad(&blob),
+            &associated(&blob),
             blob.ciphertext.as_mut_slice().into(),
         )
         .expect("chacha20poly1305 encryption is infallible for in-RAM buffers");
@@ -136,12 +217,32 @@ pub fn wrap_secret(
 /// bytes. Returns [`WrapError::Auth`] if the tag does not verify — i.e. the
 /// wrong PIN, a tampered blob, or a wrong algorithm or wrap type.
 pub fn unwrap_secret(kek: &[u8; 32], blob: &KeyBlob) -> Result<Zeroizing<Vec<u8>>, WrapError> {
+    open(kek, blob, &aad(blob))
+}
+
+/// [`unwrap_secret`] for a blob as read from flash, under the AAD of the record
+/// generation that held it.
+pub fn unwrap_stored(
+    kek: &[u8; 32],
+    record: &Stored<KeyBlob>,
+) -> Result<Zeroizing<Vec<u8>>, WrapError> {
+    match record {
+        Stored::Authentic(blob) => open(kek, blob, &aad(blob)),
+        Stored::Legacy(blob) => open(kek, blob, &aad_v2(blob)),
+    }
+}
+
+fn open(
+    kek: &[u8; 32],
+    blob: &KeyBlob,
+    associated: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, WrapError> {
     let cipher = ChaCha20Poly1305::new(kek.into());
     let mut buf = Zeroizing::new(blob.ciphertext.clone());
     cipher
         .decrypt_inout_detached(
             (&blob.aead_nonce).into(),
-            &aad(blob),
+            associated,
             buf.as_mut_slice().into(),
             (&blob.tag).into(),
         )
@@ -152,6 +253,7 @@ pub fn unwrap_secret(kek: &[u8; 32], blob: &KeyBlob) -> Result<Zeroizing<Vec<u8>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
 
     const SECRET: [u8; 32] = [0x5A; 32];
 
@@ -193,9 +295,9 @@ mod tests {
         );
         let mut want = vec![3u8];
         want.extend_from_slice(&[3; 32]);
-        assert_eq!(aad(&dev), want);
+        assert_eq!(aad_v2(&dev), want);
         want[0] = 4;
-        assert_eq!(aad(&prod), want);
+        assert_eq!(aad_v2(&prod), want);
     }
 
     #[test]
@@ -244,6 +346,32 @@ mod tests {
             t_cost: 2,
             parallelism: 1,
         }
+    }
+
+    // Without the check the first case asks for 4 TiB and the fifth never
+    // returns.
+    #[test]
+    fn work_factors_no_firmware_writes_are_refused_before_any_work() {
+        for (m_cost, t_cost, parallelism) in [
+            (u32::MAX, 1, 1),
+            (Argon2Params::MAX_M_COST + 1, 1, 1),
+            (0, 1, 1),
+            (32, 0, 1),
+            (32, u32::MAX, 1),
+            (32, 1, 0),
+            (32, 1, 4),
+        ] {
+            let params = Argon2Params {
+                m_cost,
+                t_cost,
+                parallelism,
+            };
+            assert!(!kdf_can_run(&params), "{params:?}");
+            let kek = pin_kek(b"a pin", &[0; 16], &params, &[0; 32]);
+            assert_eq!(kek.err(), Some(WrapError::Kdf), "{params:?}");
+        }
+        assert!(kdf_can_run(&params()));
+        assert!(pin_kek(b"a pin", &[0; 16], &params(), &[0; 32]).is_ok());
     }
 
     /// Deriving with caller-owned (wiped) Argon2 memory must give exactly the
@@ -381,5 +509,45 @@ mod tests {
         );
         blob.wrap_type = WrapType::PinKek;
         assert_eq!(unwrap_seed(&kek, &blob), Err(WrapError::Auth));
+    }
+
+    // Breaks if the AAD stops covering the public key or the type byte, or the
+    // nonce or tag stops being checked.
+    #[test]
+    fn changing_any_authenticated_byte_of_a_record_makes_unwrap_fail() {
+        let kek = dev_kek(&SECRET);
+        for wrap_type in [WrapType::DevKek, WrapType::PinKek] {
+            let bytes = wrap_secret(
+                &kek,
+                KeyAlg::P384,
+                wrap_type,
+                &[0x11; 48],
+                &[0x04; 97],
+                &[6; 16],
+                &[7; 12],
+            )
+            .to_bytes();
+            // The trailing 16 bytes are the Argon2 salt: not authenticated,
+            // since a changed salt changes the KEK instead.
+            for at in 0..bytes.len() - 16 {
+                for bit in [0x01u8, 0x80] {
+                    let mut forged = bytes.clone();
+                    forged[at] ^= bit;
+                    if let Some(blob) = KeyBlob::from_bytes(&forged) {
+                        assert_eq!(
+                            unwrap_secret(&kek, &blob),
+                            Err(WrapError::Auth),
+                            "{wrap_type:?} byte {at}"
+                        );
+                    }
+                }
+            }
+            // The other type byte of the same length parses and must not open.
+            let mut swapped = bytes.clone();
+            swapped[0] ^= 5 ^ 6;
+            let blob = KeyBlob::from_bytes(&swapped).unwrap();
+            assert_ne!(blob.wrap_type, wrap_type);
+            assert_eq!(unwrap_secret(&kek, &blob), Err(WrapError::Auth));
+        }
     }
 }

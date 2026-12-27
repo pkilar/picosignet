@@ -164,7 +164,7 @@ func TestMalformedRepliesDoNotPanic(t *testing.T) {
 		name string
 		run  func(args []string) error
 	}{
-		{"init", cmdInit},
+		{"init", func(args []string) error { return cmdInit(append([]string{"--dev"}, args...)) }},
 		{"generate-key", cmdGenerateKey},
 		{"pubkey", cmdPubkey},
 		{"status", cmdStatus},

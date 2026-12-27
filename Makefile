@@ -6,6 +6,9 @@
 
 FW_TARGET := thumbv8m.main-none-eabihf
 FW_BIN    := target/$(FW_TARGET)/release/hsm-fw
+# Extra cargo flags for the firmware build. FW_CARGO_FLAGS=--no-default-features
+# leaves out the reader for version 2 flash records (docs/FLASH_LAYOUT.md).
+FW_CARGO_FLAGS ?=
 
 # Boot-signing material for production secure boot (gitignored; see
 # docs/PROVISIONING.md). Losing the key bricks updates on burned devices.
@@ -21,6 +24,7 @@ all: test build-fw go-test
 .PHONY: test
 test:                 ## hsm-core unit tests + golden-vector check
 	cargo test
+	cargo test -p hsm-core --no-default-features
 	bash tests/golden/verify_golden.sh
 
 .PHONY: fmt
@@ -35,12 +39,13 @@ fmt-check:
 clippy:
 	cargo clippy --workspace --exclude hsm-fw -- -D warnings
 	cargo clippy -p hsm-fw --target $(FW_TARGET) -- -D warnings
+	cargo clippy -p hsm-fw --target $(FW_TARGET) --no-default-features -- -D warnings
 
 # ---- Firmware -------------------------------------------------------------
 
 .PHONY: build-fw
 build-fw:             ## cross-build the RP2350 firmware (release)
-	cargo build -p hsm-fw --target $(FW_TARGET) --release
+	cargo build -p hsm-fw --target $(FW_TARGET) --release $(FW_CARGO_FLAGS)
 
 .PHONY: uf2
 uf2: build-fw         ## produce an (unsigned) UF2 for BOOTSEL flashing
@@ -79,7 +84,7 @@ flash-uf2-signed: uf2-signed  ## flash the SIGNED image over picoboot (required 
 
 .PHONY: flash
 flash: build-fw       ## flash an attached probe via probe-rs
-	cargo run -p hsm-fw --target $(FW_TARGET) --release
+	cargo run -p hsm-fw --target $(FW_TARGET) --release $(FW_CARGO_FLAGS)
 
 # ---- Go host --------------------------------------------------------------
 
@@ -94,7 +99,8 @@ install:              ## install the PicoSignet CLI to $(GOPATH)/bin (on PATH)
 	cd host && go install ./cmd/picosignet
 
 .PHONY: go-test
-go-test:
+go-test:              ## host vet + tests (two packages drive the simulator: build it first)
+	cargo build -p hsm-sim
 	cd host && go vet ./... && go test ./...
 
 # ---- Differential & HIL ---------------------------------------------------
@@ -103,6 +109,14 @@ go-test:
 test-diff:            ## differential cert comparison vs x/crypto/ssh
 	cargo build -p hsm-sim
 	cd tests/differential && go test ./...
+
+.PHONY: test-usb
+test-usb:             ## the firmware's USB session logic on the host, over a scripted USB controller
+	bash tests/usb-session/run.sh
+
+.PHONY: test-provision
+test-provision:       ## the provisioning script against a stand-in picotool (burns nothing)
+	bash tests/provision/run.sh
 
 .PHONY: hil
 hil:                  ## hardware-in-the-loop (requires a flashed device)

@@ -4,25 +4,26 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"reflect"
-	"slices"
 	"strings"
 	"testing"
 
 	"github.com/pkilar/cerberus/messages"
 )
 
-// SignerLine drops every key that is not a signer variant, so a variant added
-// to cerberus would vanish at the bridge without this check.
+// SignerLine refuses every key that is not a signer variant, so a variant added
+// to cerberus would be refused at the bridge without this check.
 func TestSignerVariantsMatchCerberus(t *testing.T) {
 	rt := reflect.TypeFor[messages.Request]()
-	var tags []string
 	for i := range rt.NumField() {
 		name, _, _ := strings.Cut(rt.Field(i).Tag.Get("json"), ",")
-		tags = append(tags, name)
+		if got := signerBodies[name]; got != rt.Field(i).Type.Elem() {
+			t.Errorf("messages.Request field %q holds %v; signerBodies has %v", name, rt.Field(i).Type.Elem(), got)
+		}
 	}
-	if !slices.Equal(tags, signerVariants[:]) {
-		t.Fatalf("messages.Request has JSON keys %q; signerVariants is %q", tags, signerVariants)
+	if len(signerBodies) != rt.NumField() {
+		t.Errorf("signerBodies has %d variants, messages.Request %d", len(signerBodies), rt.NumField())
 	}
 }
 
@@ -36,7 +37,7 @@ func TestIsManagementLine(t *testing.T) {
 		{`{"ping":{}}`, false},
 		{`{"signSshKey":{"ssh_key":"x"}}`, false},
 		{`{"getEnclaveMetrics":{}}`, false},
-		{`{}`, false},
+		{`{}`, true},
 		// Fails closed: a line the firewall cannot read is refused.
 		{`not json`, true},
 		{``, true},
@@ -67,15 +68,8 @@ func TestSignerLine(t *testing.T) {
 		{` { "signSshKey" : { "ssh_key" : "x", "principals" : [ "a" ] } } `, `{"signSshKey":{"ssh_key":"x","principals":["a"]}}`},
 		// Values reach the device unchanged: no HTML escaping.
 		{`{"signSshKey":{"key_id":"<a&b>"}}`, `{"signSshKey":{"key_id":"<a&b>"}}`},
-		// Only top-level keys select a command; the device ignores a nested hsm.
-		{`{"ping":{"hsm":{"status":{}}}}`, `{"ping":{"hsm":{"status":{}}}}`},
-		// Keys the device would ignore are dropped, including near-miss cases.
-		{`{"ping":{},"extra":{"hsm":{}}}`, `{"ping":{}}`},
-		{`{"ping":{},"x":1,"x":2}`, `{"ping":{}}`},
-		{`{"Ping":{}}`, `{}`},
-		{`{}`, `{}`},
-		// A fixed order; the device itself rejects more than one variant.
-		{`{"getEnclaveMetrics":{},"loadKeySigner":{"credentials":{}}}`, `{"loadKeySigner":{"credentials":{}},"getEnclaveMetrics":{}}`},
+		{`{"getEnclaveMetrics":{}}`, `{"getEnclaveMetrics":{}}`},
+		{`{"loadKeySigner":{"credentials":{}}}`, `{"loadKeySigner":{"credentials":{}}}`},
 	}
 	for _, tc := range cases {
 		got, err := SignerLine([]byte(tc.line))
@@ -103,6 +97,13 @@ func TestSignerLineRejects(t *testing.T) {
 	}
 
 	malformed := []string{
+		// Keys the bridge used to drop, and requests that named no one command.
+		`{"ping":{},"extra":{"hsm":{}}}`,
+		`{"ping":{},"x":1,"x":2}`,
+		`{"ping":{"hsm":{"status":{}}}}`,
+		`{"Ping":{}}`,
+		`{}`,
+		`{"getEnclaveMetrics":{},"loadKeySigner":{"credentials":{}}}`,
 		``,
 		`not json`,
 		`null`,
@@ -134,20 +135,37 @@ func FuzzSignerLine(f *testing.F) {
 		`[null,null,null,null,{"status":{}}]`,
 		`{"hsm":{"status":{}},"HSM":null}`,
 		`{}`,
+		`{"ping":{},"hſm":{}}`,
+		"{\r\n\"ping\"\n:\t{}}",
+		"{\"ping\":{}}\x00",
+		"\xef\xbb\xbf{\"ping\":{}}",
+		"{\"signSshKey\":{\"key_id\":\"a\xffb\"}}",
 	} {
 		f.Add([]byte(s))
+	}
+	for _, c := range firewallCases {
+		if len(c.line) < 1024 {
+			f.Add([]byte(c.line))
+		}
 	}
 	f.Fuzz(func(t *testing.T, line []byte) {
 		out, err := SignerLine(line)
 		if err != nil {
+			if out != nil {
+				t.Fatalf("SignerLine(%q) returned %q with error %v", line, out, err)
+			}
 			return
 		}
+		checkForwarded(t, line, out)
 		var m map[string]json.RawMessage
 		if err := json.Unmarshal(out, &m); err != nil {
 			t.Fatalf("SignerLine(%q) = %q, which is not a JSON object: %v", line, out, err)
 		}
+		if len(m) != 1 || len(out) > len(line) {
+			t.Fatalf("SignerLine(%q) = %q, want one operation, no longer than the request", line, out)
+		}
 		for k := range m {
-			if !slices.Contains(signerVariants[:], k) {
+			if signerBodies[k] == nil {
 				t.Fatalf("SignerLine(%q) = %q, which keeps key %q", line, out, k)
 			}
 		}
@@ -184,5 +202,89 @@ func TestRequestMarshal(t *testing.T) {
 	want := `{"hsm":{"setTime":{"unixSeconds":1700000000}}}`
 	if string(b) != want {
 		t.Errorf("Marshal = %s, want %s", b, want)
+	}
+}
+
+// What cerberus marshals from its own types is accepted as it is, so refusing
+// unknown fields costs its requests nothing.
+func TestSignerLineAcceptsWhatCerberusMarshals(t *testing.T) {
+	for name, req := range map[string]messages.Request{
+		"loadKeySigner": {LoadKeySigner: &messages.LoadKeySignerRequest{
+			Credentials: messages.Credentials{AccessKeyId: "a", SecretAccessKey: "s", Token: "t"},
+		}},
+		"signSshKey": {SignSshKey: &messages.EnclaveSigningRequest{
+			SSHKey: "ssh-ed25519 AAAA", KeyID: "i", Principals: []string{"p"}, Validity: "5m",
+			Permissions:      map[string]string{"permit-pty": ""},
+			CustomAttributes: map[string]string{"a@b": "c"},
+			CriticalOptions:  map[string]string{"force-command": "/bin/true"},
+		}},
+		"signSshKey, zero":  {SignSshKey: &messages.EnclaveSigningRequest{}},
+		"ping":              {Ping: &messages.PingRequest{}},
+		"getEnclaveMetrics": {GetEnclaveMetrics: &messages.GetEnclaveMetricsRequest{}},
+	} {
+		line, err := json.Marshal(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, err := SignerLine(line); err != nil || !bytes.Equal(got, line) {
+			t.Errorf("%s: SignerLine(%s) = %s, %v", name, line, got, err)
+		}
+	}
+}
+
+// An hsm key is reported as management even behind another fault, and a
+// refusal quotes only the start of a long key.
+func TestSignerLineRefusalDetails(t *testing.T) {
+	for _, line := range []string{
+		`{"junk":1,"hsm":{}}`,
+		`{"ping":{},"signSshKey":{},"HSM":{}}`,
+		`{"ping":{},"ping":{},"hsm":{}}`,
+		`{"ping":1,"hsm":{}}`,
+	} {
+		if _, err := SignerLine([]byte(line)); !errors.Is(err, ErrManagementLine) {
+			t.Errorf("SignerLine(%q) error = %v, want ErrManagementLine", line, err)
+		}
+	}
+	long := strings.Repeat("k", 10000)
+	for _, line := range []string{
+		`{"` + long + `":1}`,
+		`{"signSshKey":{"` + long + `":1}}`,
+		`{"signSshKey":{"permissions":{"` + long + `":"","` + long + `":""}}}`,
+	} {
+		if _, err := SignerLine([]byte(line)); err == nil || len(err.Error()) > 200 {
+			t.Errorf("error = %.300v (%d bytes)", err, len(fmt.Sprint(err)))
+		}
+	}
+}
+
+func TestStatusDecodesPhysicalRecovery(t *testing.T) {
+	for line, want := range map[string]bool{
+		`{"hsm":{"status":{"physicalRecovery":true}}}`:  true,
+		`{"hsm":{"status":{"physicalRecovery":false}}}`: false,
+		`{"hsm":{"status":{}}}`:                         false, // older firmware
+	} {
+		var r Response
+		if err := json.Unmarshal([]byte(line), &r); err != nil {
+			t.Fatal(err)
+		}
+		if got := r.Hsm.Status.PhysicalRecovery; got != want {
+			t.Errorf("%s: PhysicalRecovery = %t", line, got)
+		}
+	}
+}
+
+func TestStatusDecodesLegacyRecords(t *testing.T) {
+	for line, want := range map[string]bool{
+		`{"hsm":{"status":{"legacyRecords":true}}}`:  true,
+		`{"hsm":{"status":{"legacyRecords":false}}}`: false,
+		`{"hsm":{"status":{}}}`:                      false, // omitted when false, and by older firmware
+	} {
+		var r Response
+		if err := json.Unmarshal([]byte(line), &r); err != nil {
+			t.Fatal(err)
+		}
+		if got := r.Hsm.Status.LegacyRecords; got != want {
+			t.Errorf("%s: LegacyRecords = %t", line, got)
+		}
 	}
 }

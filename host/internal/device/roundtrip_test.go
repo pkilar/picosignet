@@ -88,14 +88,14 @@ func TestRoundTripBoundedRead(t *testing.T) {
 	}
 	s := newFakeSerial(t, f, 5*time.Second)
 	_, err := s.RoundTrip(context.Background(), []byte("x"))
-	if err == nil || !strings.Contains(err.Error(), "maximum line length") {
+	if err == nil || errors.Is(err, ErrReplyTooLarge) || !strings.Contains(err.Error(), "no end of line") {
 		t.Fatalf("err = %v", err)
 	}
 	if !s.poisoned {
 		t.Error("link not poisoned")
 	}
-	if f.read > maxLine+2*4096 {
-		t.Errorf("read %d bytes, want roughly <= %d", f.read, maxLine)
+	if f.read > maxDiscard+2*4096 {
+		t.Errorf("read %d bytes, want roughly <= %d", f.read, maxDiscard)
 	}
 }
 
@@ -161,7 +161,7 @@ func TestRoundTripExtraDataIsDesync(t *testing.T) {
 	}
 	// The next call must reconnect and recover.
 	s.open = func(string) (linkPort, error) {
-		return &fakePort{onWrite: func(f *fakePort, b []byte) { f.feed("ok\n") }}, nil
+		return &fakePort{onWrite: answering("aa", "ok")}, nil
 	}
 	got, err = s.RoundTrip(context.Background(), []byte("x"))
 	if err != nil || string(got) != "ok" {

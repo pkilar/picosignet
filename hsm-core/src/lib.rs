@@ -24,6 +24,7 @@ pub mod keys;
 pub mod lineio;
 pub mod metrics;
 pub mod pin;
+pub mod port;
 pub mod proto;
 pub mod rng;
 pub mod selftest;

@@ -82,7 +82,7 @@ func TestOversizeRequestGetsErrorLine(t *testing.T) {
 func TestSignerLineOverDeviceCapRejectedLocally(t *testing.T) {
 	dev := &countingConn{}
 	c := dialLoop(t, dev)
-	big := `{"signSshKey":{"sshKey":"` + strings.Repeat("A", maxDeviceLine) + `","keyId":"k","principals":["p"],"validity":"5m"}}`
+	big := `{"signSshKey":{"ssh_key":"` + strings.Repeat("A", maxDeviceLine) + `","key_id":"k","principals":["p"],"validity":"5m"}}`
 	got := exchange(t, c, big)
 	if want := `{"error":"request too large (max 16384 bytes)"}`; got != want {
 		t.Errorf("got %q, want %q", got, want)

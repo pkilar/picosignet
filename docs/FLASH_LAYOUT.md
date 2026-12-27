@@ -35,19 +35,103 @@ vector table inside the first 4 KiB). Current firmware footprint is ≈190 KiB.
 A/B pairs give power-fail safety. Each record:
 
 ```
-magic "UHSM" (u32) | version (u16=2) | seq (u32) | payload_len (u16) | payload | crc32 (u32)
+magic "UHSM" (u32) | version (u16=3) | seq (u32) | payload_len (u16) | payload | tag[32]
 ```
 
-- **Read**: parse both copies; pick the highest `seq` whose CRC validates. A torn
-  write leaves the older valid copy intact.
-- **Write**: `seq = max(existing)+1`, written to the *lower-seq* copy, so the most
-  recent good record survives until the new write completes. The whole sector
-  is read back after programming and must match byte for byte; otherwise the
-  write fails with `ERR_FLASH`. The RP2350 ROM flash routines return no status,
-  so this read-back is how a write-protected or failing chip is noticed.
-- CRC-32 (ISO-HDLC) over everything preceding the CRC.
-- The schema `version` is **2**. v1 (which stored the Argon2 salt in the config
-  record) is rejected by the version check.
+- **Order**: `a` is newer than `b` when `(a - b) mod 2^32`, read as a signed
+  number, is positive, so the order survives the wrap from `0xFFFFFFFF` to 0.
+- **Read**: parse both copies; pick the newest `seq` whose tag verifies (copy A
+  on a tie). A torn write leaves the other valid copy intact. A pair that holds
+  data but no valid record is a storage fault, never an empty pair.
+- **Write**: `seq = latest + 1` (1 with no valid copy), written to the copy that
+  does not hold the latest record, so that record survives until the new write
+  completes. The whole sector is read back after programming and must match
+  byte for byte; otherwise the write fails with `ERR_FLASH`. The RP2350 ROM
+  flash routines return no status, so this read-back is how a write-protected or
+  failing chip is noticed.
+- **Key replacement**: a new key record revokes the old one (old PIN, or old CA
+  key), so `init`, `generateKey` and `changePin` store it in both copies: write
+  the copy without the latest record, read the pair back, then write the other
+  copy with the next `seq` and read both back. A power cut at any point leaves
+  either the whole old record or the whole new one in use. The config and
+  time-floor pairs keep the older record in their other copy.
+- **Key repair**: whenever the records are read (at boot, and after a failed
+  command), a key copy that is not a valid record with the same payload as the
+  latest one (older, damaged or erased) is rewritten from it. This needs no PIN
+  and closes the gap a power cut leaves between the two writes; a device written
+  by earlier firmware gets its second copy on the first boot. A locked-out
+  device that is due to wipe its key is left alone. Until the repair happens, an
+  older record can still be in flash.
+- The schema `version` is **3**. v1 (which stored the Argon2 salt in the config
+  record) is rejected by the version check; version 2 is described below.
+
+### Record authentication
+
+`tag = HMAC-SHA-256(K_mac, "picosignet-record-v3" || pair || header || payload)`,
+compared in constant time.
+
+- `K_mac = HKDF-SHA256(ikm = OTP secret, info = "picosignet-record-mac-v3")`. It
+  is derived at boot, kept in RAM only, and wiped before a reboot to the
+  bootloader.
+- `pair` is one byte: 1 = CONFIG, 2 = KEY, 3 = TIME. A record cannot be moved
+  to another pair. It can be moved between the A and B copies of its pair.
+- `header` is the 12 bytes from `magic` to `payload_len`.
+- Without the OTP secret a device whose record pairs are not all erased reports
+  `storageFault`; nothing is erased or rewritten.
+
+**Not authenticated, by design.** Someone who can write the flash can still do
+the following:
+
+- reset or advance the **PIN attempt counter**: a bit-clear tick log cannot
+  carry a MAC, and any flash-only scheme can be replayed as a whole image;
+- change the **time-floor tick log** that follows the record in its sector;
+- **replay older records** of the same device. A tag does not show freshness: if
+  both copies of a pair are replaced with an earlier authentic record, it is
+  accepted (an old PIN, an old CA key, an old config or an old time floor);
+- **pair records written at different times.** Each record is checked on its
+  own, and the config and the key do not name each other, so a key record can
+  stand beside a config this device wrote earlier, or writes after an erase and
+  a fresh `init`. The wrap type inside the key's AEAD data keeps a production
+  key from loading under a dev config and the reverse.
+
+They can also erase or corrupt records.
+
+### Version 2 records (cargo feature `legacy-v2-records`)
+
+Earlier firmware wrote `version = 2` with a CRC-32 (ISO-HDLC) over everything
+before it in place of the tag. A CRC is not authentication. With the feature
+`legacy-v2-records` (on by default) such a record is read **only when its pair
+holds no valid version 3 record**, and is treated as unauthenticated:
+
+- `status` reports `legacyRecords: true`.
+- A locked device reports no public key from a version 2 KEY record
+  (`getPublicKey` answers `ERR_LOCKED`).
+- The first successful unwrap of the CA key migrates: TIME, then CONFIG, then
+  KEY are written as version 3 in both copies. In production mode that is the
+  first successful `unlock` (or `changePin` / `generateKey`); in dev mode it is
+  the boot. The key is wrapped again with a fresh nonce. A dev device with no key
+  migrates its CONFIG at boot.
+- If a migration write fails the device stays in the version 2 state and the next
+  unwrap or boot tries again; `unlock` still succeeds, while `changePin` and
+  `generateKey` are refused until CONFIG and TIME have been migrated.
+- Migration authenticates the config and floor as it finds them: nothing can tell
+  whether they were altered while they were version 2.
+- Until then nothing from a version 2 record is written back: the key repair
+  skips it, and `setTime` holds time absorbed over a version 2 floor in RAM.
+- A version 2 CONFIG next to a version 3 KEY is a storage fault, and a version 2
+  TIME record next to a version 3 KEY or CONFIG is refused: migration writes
+  them first, so either was planted.
+
+**Disabling it.** Once every device has been unlocked once on this firmware (and
+`status` no longer shows `legacyRecords`), build without the feature
+(`--no-default-features`, keeping the other features you need). A version 2
+record is then no record at all. Until then, someone who can write the flash and
+kept a copy of a device's old version 2 KEY record can erase the version 3 KEY
+copies and put the device back into the version 2 state, with the key and PIN of
+that copy. A forged version 2 record does not unwrap: the public key stays
+hidden, and each `unlock` tried against it costs a PIN attempt, up to the
+lockout (and the key wipe, if the planted CONFIG asks for it).
+
 
 ### Trusted-time-floor payload
 
@@ -63,7 +147,8 @@ set may also pull the floor forward toward the host's time, to cover the
 downtime the device could not measure, but only out of the allowance: at most
 900 s, refilled at 900 s per day of uptime, and only in steps of at least 60 s.
 
-Page 0 of the record's sector holds the record. The rest of the sector is a
+Page 0 of the record's sector holds the record (56 bytes; 28 in version 2, with
+the tick log at the same place). The rest of the sector is a
 bit-clear tick log, like the PIN counter: each byte that has left `0xFF` is
 60 s of uptime measured since the record was written. A tick is a one-byte
 program, so the floor is saved every minute (at the next request) without
@@ -75,12 +160,18 @@ the 3840-tick log fills (~2.7 days of uptime).
 `mode (u8: 0=dev,1=prod) | argon2 m_cost (u32, KiB) | t_cost (u32) | parallelism
 (u8) | max_retries (u8) | wipe_on_lockout (u8) | fw_version[3]`.
 
+A config is used only if firmware could have written it: `parallelism` 1,
+`m_cost` 8 to 256, `t_cost` 1 to 64 and, in production mode, `max_retries`
+of at least 1. Anything else is an invalid record, which is a storage fault
+and costs no PIN attempt. Firmware has written the work factors 64/3, 256/14
+and 256/23 (`m_cost`/`t_cost`).
+
 ### KeyBlob payload
 
 `type (u8) | aead_nonce[12] | pubkey[P] | ciphertext[S] | aead_tag[16] | salt[16]`,
 where `type` names both the key algorithm and the wrap:
 
-| Type | Key | Wrap | `pubkey` (P) | `ciphertext` (S) | Record |
+| Type | Key | Wrap | `pubkey` (P) | `ciphertext` (S) | Payload |
 | --- | --- | --- | --- | --- | --- |
 | 5 | ECDSA P-384 | dev KEK | 97: uncompressed SEC1 point `04 ‖ X ‖ Y` | 48: private scalar | 190 B |
 | 6 | ECDSA P-384 | PIN KEK | 97 | 48 | 190 B |
@@ -93,7 +184,9 @@ earlier firmware wrote it, so an upgraded device can verify its PIN, change it
 and rotate the key, but it never signs with an Ed25519 key (see
 [PROTOCOL.md](PROTOCOL.md), `ERR_LEGACY_KEY`).
 
-- `pubkey` is stored **in the clear** so `getPublicKey` works while locked.
+- `pubkey` is stored **in the clear** so `getPublicKey` works while locked. The
+  record tag vouches for it; for a version 2 record nothing does until the key
+  has been unwrapped.
 - `ciphertext` is the CA secret, AEAD-sealed with ChaCha20-Poly1305. On unlock
   the device checks that the secret produces `pubkey` and refuses the key if
   not.
@@ -103,10 +196,11 @@ and rotate the key, but it never signs with an Ed25519 key (see
   single atomic record: the wrapped secret and the salt needed to unwrap it can
   never be torn apart across a power loss (which previously could strand the CA
   key under a salt the active config no longer held).
-- AEAD AAD = `type ‖ pubkey`, so a blob cannot be presented under a different
-  algorithm or wrap type, or paired with a different public key. For an
-  Ed25519 record this is the same AAD earlier firmware used. A tampered `salt`
-  simply yields the wrong KEK, so the AEAD tag check fails.
+- AEAD AAD = `"picosignet-key-v3" ‖ type ‖ pubkey`, so a blob cannot be
+  presented under a different algorithm or wrap type, paired with a different
+  public key, or copied into a version 2 record. A version 2 record unwraps under
+  `type ‖ pubkey`, as earlier firmware wrote it. A tampered `salt` simply yields
+  the wrong KEK, so the AEAD tag check fails.
 - Types 1/2 were the earlier v1 wraps without the OTP binding; the parser
   rejects them.
 

@@ -199,30 +199,31 @@ pub fn parse_authorized_key(input: &str) -> Result<ParsedKey, KeyError> {
     if line.is_empty() {
         return Err(KeyError::Parse);
     }
-    let tokens: Vec<&str> = line.split_whitespace().collect();
+    // Walked in place, not collected: a line of one-byte tokens would cost an
+    // index many times its own size.
+    let mut tokens = line.split_whitespace();
 
     // Locate the key-type token. A bare key has it first; options before it are
     // rejected. An explicitly unsupported type is rejected with a reason.
-    let mut type_idx: Option<usize> = None;
-    for (i, t) in tokens.iter().enumerate() {
+    let mut preceded = false;
+    let algo = loop {
+        let t = tokens.next().ok_or(KeyError::Parse)?;
         if cert_algo_for(t).is_some() {
-            type_idx = Some(i);
-            break;
+            break t;
         }
         if is_known_unsupported(t) {
             return Err(KeyError::Rejected(format!(
                 "unsupported public key type: {t}"
             )));
         }
-    }
-    let idx = type_idx.ok_or(KeyError::Parse)?;
-    if idx > 0 {
+        preceded = true;
+    };
+    if preceded {
         // Tokens precede the key type: these are authorized_keys options.
         return Err(KeyError::Options);
     }
 
-    let algo = tokens[idx];
-    let blob_b64 = tokens.get(idx + 1).ok_or(KeyError::Parse)?;
+    let blob_b64 = tokens.next().ok_or(KeyError::Parse)?;
     let blob = b64_decode(blob_b64)?;
 
     // Verify the embedded algorithm name matches the declared one.
@@ -660,5 +661,137 @@ mod tests {
             parse_authorized_key(line),
             Err(KeyError::Rejected(_))
         ));
+    }
+
+    fn xorshift(state: &mut u64, n: usize) -> usize {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        (*state % n as u64) as usize
+    }
+
+    /// One well-formed (algorithm, blob) per certifiable key family.
+    fn sample_blobs() -> Vec<(&'static str, Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut add = |algo: &'static str, fields: &[&[u8]]| {
+            let mut blob = Vec::new();
+            put_string(&mut blob, algo.as_bytes());
+            for f in fields {
+                put_string(&mut blob, f);
+            }
+            out.push((algo, blob));
+        };
+        add("ssh-ed25519", &[&[7; 32]]);
+        add("ssh-rsa", &[&[1, 0, 1], &[0x7F; 256]]);
+        let mut one = [0u8; 32];
+        one[31] = 1;
+        let point = p256::SecretKey::from_slice(&one)
+            .unwrap()
+            .public_key()
+            .to_sec1_point(false);
+        add("ecdsa-sha2-nistp256", &[b"nistp256", point.as_bytes()]);
+        let mut one = [0u8; 48];
+        one[47] = 1;
+        let point = p384::SecretKey::from_slice(&one)
+            .unwrap()
+            .public_key()
+            .to_sec1_point(false);
+        add("ecdsa-sha2-nistp384", &[b"nistp384", point.as_bytes()]);
+        let mut one = [0u8; 66];
+        one[65] = 1;
+        let point = p521::SecretKey::from_slice(&one)
+            .unwrap()
+            .public_key()
+            .to_sec1_point(false);
+        add("ecdsa-sha2-nistp521", &[b"nistp521", point.as_bytes()]);
+        out
+    }
+
+    // Breaks if a length check goes missing in the reader or a key arm: a short
+    // blob would panic or be accepted and spliced into a certificate.
+    #[test]
+    fn every_truncation_of_every_key_type_is_refused() {
+        for (algo, blob) in sample_blobs() {
+            let full = format!("{algo} {}", b64_encode(&blob));
+            assert!(parse_authorized_key(&full).is_ok(), "{algo}");
+            for len in 0..blob.len() {
+                let line = format!("{algo} {}", b64_encode(&blob[..len]));
+                assert!(parse_authorized_key(&line).is_err(), "{algo} cut to {len}");
+            }
+        }
+    }
+
+    // Breaks if any input can make the parser panic, or an accepted blob's
+    // key_body is not exactly the bytes after the algorithm name.
+    #[test]
+    fn mutated_and_random_keys_never_panic_or_over_read() {
+        let samples = sample_blobs();
+        let mut s = 0x9E37_79B9_7F4A_7C15u64;
+        for _ in 0..6000 {
+            let (algo, blob) = &samples[xorshift(&mut s, samples.len())];
+            let mut blob = blob.clone();
+            for _ in 0..1 + xorshift(&mut s, 3) {
+                let at = xorshift(&mut s, blob.len() + 1);
+                match xorshift(&mut s, 4) {
+                    0 if at < blob.len() => blob[at] ^= 1 << xorshift(&mut s, 8),
+                    1 => blob.truncate(at),
+                    2 => blob.insert(at, xorshift(&mut s, 256) as u8),
+                    _ => {
+                        // Plant a huge or slightly-too-long length prefix.
+                        let len = [u32::MAX, 0x8000_0000, blob.len() as u32 + 1];
+                        let bytes = len[xorshift(&mut s, 3)].to_be_bytes();
+                        let end = (at + 4).min(blob.len());
+                        blob.splice(at..end, bytes);
+                    }
+                }
+            }
+            let line = format!("{algo} {}", b64_encode(&blob));
+            if let Ok(key) = parse_authorized_key(&line) {
+                assert_eq!(key.key_body, blob[4 + algo.len()..], "{line}");
+            }
+
+            let random: Vec<u8> = (0..xorshift(&mut s, 80))
+                .map(|_| xorshift(&mut s, 256) as u8)
+                .collect();
+            let mut r = Reader::new(&random);
+            while !r.is_empty() {
+                let before = r.position();
+                let step = if xorshift(&mut s, 2) == 0 {
+                    r.read_string().map(<[u8]>::len)
+                } else {
+                    let n = xorshift(&mut s, 100);
+                    r.skip(n).map(|()| n)
+                };
+                assert!(r.position() <= random.len() && r.position() >= before);
+                match step {
+                    Ok(n) => assert!(r.position() - before >= n),
+                    Err(_) => break,
+                }
+            }
+            let text = String::from_utf8_lossy(&random);
+            let _ = parse_authorized_key(&text);
+        }
+    }
+
+    // Breaks if a certificate or security-key type is added to cert_algo_for,
+    // letting a certificate be certified again.
+    #[test]
+    fn certificates_and_security_keys_are_never_certifiable() {
+        for name in [
+            "ssh-ed25519-cert-v01@openssh.com",
+            "ssh-rsa-cert-v01@openssh.com",
+            "ecdsa-sha2-nistp256-cert-v01@openssh.com",
+            "ecdsa-sha2-nistp384-cert-v01@openssh.com",
+            "ecdsa-sha2-nistp521-cert-v01@openssh.com",
+            "sk-ssh-ed25519@openssh.com",
+            "sk-ecdsa-sha2-nistp256@openssh.com",
+        ] {
+            let mut blob = Vec::new();
+            put_string(&mut blob, name.as_bytes());
+            put_string(&mut blob, &[7; 32]);
+            let line = format!("{name} {}", b64_encode(&blob));
+            assert!(cert_algo_for(name).is_none(), "{name}");
+            assert!(parse_authorized_key(&line).is_err(), "{name}");
+        }
     }
 }

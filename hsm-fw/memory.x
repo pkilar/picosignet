@@ -59,5 +59,17 @@ SECTIONS {
     } > FLASH
 } INSERT AFTER .uninit;
 
+/* The whole of RAM, for the wipe in src/scrub.rs. */
+PROVIDE(__sram_start = ORIGIN(RAM));
+PROVIDE(__sram_end = ORIGIN(RAM) + LENGTH(RAM));
+
+/* The stack limit (MSPLIM, cortex-m-rt "set-msplim"): the end of the statics,
+ * heap included, rounded up to MSPLIM's 8-byte granule. link.x's own
+ * definition takes the location counter after .uninit, which .end_block above
+ * has moved into FLASH, where the limit would never be reached. */
+_stack_end = ALIGN(__euninit, 8);
+ASSERT(_stack_end >= ORIGIN(RAM) && _stack_end < ORIGIN(RAM) + LENGTH(RAM),
+       "the stack limit is not in RAM")
+
 PROVIDE(start_to_end = __end_block_addr - __start_block_addr);
 PROVIDE(end_to_start = __start_block_addr - __end_block_addr);
